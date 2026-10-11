@@ -15,17 +15,20 @@ export class SettingsService {
   }
 
   // Public — storefront header/footer-এ business name/logo দেখানোর জন্য
-  async getPublic() {
-    const settings = await this.getOrCreate();
-    return {
-      businessName: settings.businessName,
-      businessLogo: settings.businessLogo,
-      businessEmail: settings.businessEmail,
-      businessPhone: settings.businessPhone,
-      businessInfo: settings.businessInfo,
-      activeTheme: settings.activeTheme,
-    };
-  }
+async getPublic() {
+  const settings = await this.getOrCreate();
+  return {
+    businessName: settings.businessName,
+    businessLogo: settings.businessLogo,
+    businessEmail: settings.businessEmail,
+    businessPhone: settings.businessPhone,
+    businessInfo: settings.businessInfo,
+    favicon: settings.favicon,
+    metaDescription: settings.metaDescription,
+    metaKeywords: settings.metaKeywords,
+    activeTheme: settings.activeTheme,
+  };
+}
 
   // Admin — সব ফিল্ড (isInstalled সহ) দেখতে পারবে
   async getAdmin() {

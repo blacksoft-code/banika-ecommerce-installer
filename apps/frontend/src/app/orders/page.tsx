@@ -13,7 +13,7 @@ type Order = {
   totalAmount: number;
   shippingFee: number;
   createdAt: string;
-  items: { id: string; quantity: number; price: number; product: { name: string; images: string[] } }[];
+  items: { id: string; quantity: number; price: number; variantLabel: string | null; product: { name: string; images: string[] } }[];
 };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -132,7 +132,8 @@ function OrderCard({ order }: { order: Order }) {
       <div className="mt-4 space-y-1 text-sm text-[var(--color-stone)]">
         {order.items.map((item) => (
           <p key={item.id}>
-            {item.product.name} × {item.quantity}
+           {item.product.name}
+           {item.variantLabel ? ` (${item.variantLabel})` : ''} × {item.quantity}
           </p>
         ))}
       </div>

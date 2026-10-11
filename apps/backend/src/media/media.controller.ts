@@ -10,6 +10,8 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
+import { mkdirSync } from 'fs';
+import { randomUUID } from 'crypto';
 import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { MediaService } from './media.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -26,6 +28,7 @@ const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 export class MediaController {
   constructor(private readonly mediaService: MediaService) {}
 
+  // ---------- Public images (served from /uploads) ----------
   @Post('upload')
   @ApiConsumes('multipart/form-data')
   @UseInterceptors(
@@ -43,7 +46,7 @@ export class MediaController {
         }
         cb(null, true);
       },
-      limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+      limits: { fileSize: 5 * 1024 * 1024 },
     }),
   )
   upload(@UploadedFile() file: Express.Multer.File) {
@@ -51,6 +54,34 @@ export class MediaController {
       throw new BadRequestException('No file uploaded.');
     }
     return this.mediaService.saveRecord(file);
+  }
+
+  // ---------- Private files (digital products) — কখনো public URL-এ serve হয় না ----------
+  @Post('upload-private')
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: diskStorage({
+        destination: (_req, _file, cb) => {
+          mkdirSync('./private-uploads', { recursive: true });
+          cb(null, './private-uploads');
+        },
+        filename: (_req, file, cb) => {
+          cb(null, `${randomUUID()}${extname(file.originalname)}`);
+        },
+      }),
+      limits: { fileSize: 200 * 1024 * 1024 },
+    }),
+  )
+  uploadPrivate(@UploadedFile() file: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException('No file uploaded.');
+    }
+    return {
+      fileName: file.filename,
+      originalName: file.originalname,
+      size: file.size,
+    };
   }
 
   @Get()

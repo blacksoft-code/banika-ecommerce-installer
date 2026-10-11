@@ -15,6 +15,8 @@ const NAV = [
   { href: '/admin/shipping', label: 'Shipping' },
   { href: '/admin/themes', label: 'Themes' },
   { href: '/admin/settings', label: 'Settings' },
+  { href: '/admin/brands', label: 'Brands' },
+  { href: '/admin/attributes', label: 'Attributes' },
 ];
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {

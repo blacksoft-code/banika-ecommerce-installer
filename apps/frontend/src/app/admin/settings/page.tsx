@@ -3,22 +3,38 @@
 import { useEffect, useState } from 'react';
 import { adminFetch, uploadMedia } from '@/lib/admin-client';
 
+type SettingsForm = {
+  businessName: string;
+  businessLogo: string;
+  businessEmail: string;
+  businessPhone: string;
+  businessInfo: string;
+  favicon: string;
+  metaDescription: string;
+  metaKeywords: string;
+};
+
+const emptyForm: SettingsForm = {
+  businessName: '',
+  businessLogo: '',
+  businessEmail: '',
+  businessPhone: '',
+  businessInfo: '',
+  favicon: '',
+  metaDescription: '',
+  metaKeywords: '',
+};
+
 export default function AdminSettingsPage() {
-  const [form, setForm] = useState({
-    businessName: '',
-    businessLogo: '',
-    businessEmail: '',
-    businessPhone: '',
-    businessInfo: '',
-  });
+  const [form, setForm] = useState<SettingsForm>(emptyForm);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [uploadingField, setUploadingField] = useState<'businessLogo' | 'favicon' | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
-    adminFetch<typeof form>('/settings/admin')
+    adminFetch<Partial<Record<keyof SettingsForm, string | null>>>('/settings/admin')
       .then((data) =>
         setForm({
           businessName: data.businessName ?? '',
@@ -26,23 +42,29 @@ export default function AdminSettingsPage() {
           businessEmail: data.businessEmail ?? '',
           businessPhone: data.businessPhone ?? '',
           businessInfo: data.businessInfo ?? '',
+          favicon: data.favicon ?? '',
+          metaDescription: data.metaDescription ?? '',
+          metaKeywords: data.metaKeywords ?? '',
         }),
       )
       .finally(() => setLoading(false));
   }, []);
 
-  async function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleUpload(
+    e: React.ChangeEvent<HTMLInputElement>,
+    field: 'businessLogo' | 'favicon',
+  ) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setUploading(true);
+    setUploadingField(field);
     setError('');
     try {
       const result = await uploadMedia(file);
-      setForm({ ...form, businessLogo: `${process.env.NEXT_PUBLIC_API_URL}${result.url}` });
+      setForm({ ...form, [field]: `${process.env.NEXT_PUBLIC_API_URL}${result.url}` });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
-      setUploading(false);
+      setUploadingField(null);
     }
   }
 
@@ -104,9 +126,37 @@ export default function AdminSettingsPage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img src={form.businessLogo} alt="Logo" className="h-14 w-14 object-contain" />
             )}
-            <input type="file" accept="image/*" onChange={handleLogoUpload} disabled={uploading} className="text-sm" />
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(e) => handleUpload(e, 'businessLogo')}
+              disabled={uploadingField !== null}
+              className="text-sm"
+            />
           </div>
-          {uploading && <p className="mt-1 text-xs text-[var(--color-stone)]">Uploading…</p>}
+          {uploadingField === 'businessLogo' && (
+            <p className="mt-1 text-xs text-[var(--color-stone)]">Uploading…</p>
+          )}
+        </div>
+
+        <div>
+          <label className={labelClass}>Favicon</label>
+          <div className="mt-1 flex items-center gap-4">
+            {form.favicon && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={form.favicon} alt="Favicon" className="h-8 w-8 object-contain" />
+            )}
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(e) => handleUpload(e, 'favicon')}
+              disabled={uploadingField !== null}
+              className="text-sm"
+            />
+          </div>
+          {uploadingField === 'favicon' && (
+            <p className="mt-1 text-xs text-[var(--color-stone)]">Uploading…</p>
+          )}
         </div>
 
         <div>
@@ -138,9 +188,34 @@ export default function AdminSettingsPage() {
           />
         </div>
 
+        <div className="border-t border-[var(--color-ink)]/10 pt-5">
+          <p className="font-[var(--font-display)] text-base text-[var(--color-ink)]">
+            SEO
+          </p>
+        </div>
+
+        <div>
+          <label className={labelClass}>Meta description</label>
+          <textarea
+            rows={2}
+            className={inputClass}
+            value={form.metaDescription}
+            onChange={(e) => setForm({ ...form, metaDescription: e.target.value })}
+          />
+        </div>
+
+        <div>
+          <label className={labelClass}>Meta keywords (comma separated)</label>
+          <input
+            className={inputClass}
+            value={form.metaKeywords}
+            onChange={(e) => setForm({ ...form, metaKeywords: e.target.value })}
+          />
+        </div>
+
         <button
           type="submit"
-          disabled={saving || uploading}
+          disabled={saving || uploadingField !== null}
           className="bg-[var(--color-ink)] px-5 py-2 text-sm text-[var(--color-paper)] hover:bg-[var(--color-marigold)] hover:text-[var(--color-ink)] disabled:opacity-50"
         >
           {saving ? 'Saving…' : 'Save changes'}

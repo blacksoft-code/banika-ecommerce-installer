@@ -1,15 +1,25 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CouponsService } from '../coupons/coupons.service';
 import { CheckoutDto } from './dto/checkout.dto';
 
 type CartIdentity = { userId?: string; guestToken?: string };
+
+const variantInclude = {
+  attributes: { include: { attributeValue: { include: { attribute: true } } } },
+} satisfies Prisma.ProductVariantInclude;
+
+type VariantWithAttrs = Prisma.ProductVariantGetPayload<{ include: typeof variantInclude }>;
+
+function labelOf(variant: VariantWithAttrs | null | undefined): string | null {
+  if (!variant) return null;
+  return [...variant.attributes]
+    .sort((a, b) => a.attributeValue.attribute.name.localeCompare(b.attributeValue.attribute.name))
+    .map((a) => `${a.attributeValue.attribute.name}: ${a.attributeValue.value}`)
+    .join(', ');
+}
 
 @Injectable()
 export class CartService {
@@ -20,13 +30,9 @@ export class CartService {
 
   private async getOrCreateCart(identity: CartIdentity) {
     if (identity.userId) {
-      let cart = await this.prisma.cart.findUnique({
-        where: { userId: identity.userId },
-      });
+      let cart = await this.prisma.cart.findUnique({ where: { userId: identity.userId } });
       if (!cart) {
-        cart = await this.prisma.cart.create({
-          data: { userId: identity.userId },
-        });
+        cart = await this.prisma.cart.create({ data: { userId: identity.userId } });
       } else if (cart.status !== 'ACTIVE') {
         cart = await this.prisma.cart.update({
           where: { id: cart.id },
@@ -55,11 +61,16 @@ export class CartService {
     });
   }
 
-  // ---------------- Response সাজানো (items + smart pricing + coupon) ----------------
+  // ---------------- Response সাজানো ----------------
   private async formatCart(cartId: string) {
     const cart = await this.prisma.cart.findUnique({
       where: { id: cartId },
-      include: { items: { include: { product: true } } },
+      include: {
+        items: {
+          include: { product: true, variant: { include: variantInclude } },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
     });
     if (!cart) throw new NotFoundException('Cart not found.');
 
@@ -69,27 +80,47 @@ export class CartService {
     let hasStockIssue = false;
 
     const items = cart.items.map((item) => {
-      const currentUnitPrice = item.product.discountPrice ?? item.product.price;
+      const { product, variant } = item;
+      const isDigital = product.type === 'DIGITAL';
+      const label = labelOf(variant);
+
+      const currentUnitPrice = variant
+        ? (variant.discountPrice ?? variant.price)
+        : (product.discountPrice ?? product.price);
+      const originalUnit = variant ? variant.price : product.price;
+
+      const unavailable =
+        !product.isActive || !!product.archivedAt || (!!variant && !variant.isActive);
+      const available = isDigital
+        ? null
+        : unavailable
+          ? 0
+          : variant
+            ? variant.stock
+            : product.stock;
+
       const priceChanged = item.priceAtAdd !== currentUnitPrice;
       if (priceChanged) hasPriceChange = true;
 
-      const stockIssue = item.quantity > item.product.stock;
+      const stockIssue = !isDigital && item.quantity > (available ?? 0);
       if (stockIssue) hasStockIssue = true;
 
       subtotal += currentUnitPrice * item.quantity;
-      originalTotal += item.product.price * item.quantity;
+      originalTotal += originalUnit * item.quantity;
 
       return {
         id: item.id,
         productId: item.productId,
-        name: item.product.name,
-        image: item.product.images[0] ?? null,
+        variantId: item.variantId,
+        variantLabel: label,
+        name: label ? `${product.name} (${label})` : product.name,
+        image: variant?.image ?? product.images[0] ?? null,
         unitPrice: currentUnitPrice,
         priceAtAdd: item.priceAtAdd,
         priceChanged,
         quantity: item.quantity,
         lineTotal: currentUnitPrice * item.quantity,
-        availableStock: item.product.stock,
+        availableStock: available,
         stockIssue,
       };
     });
@@ -103,17 +134,11 @@ export class CartService {
 
     if (cart.couponCode) {
       try {
-        const result = await this.couponsService.validateAndCompute(
-          cart.couponCode,
-          subtotal,
-        );
+        const result = await this.couponsService.validateAndCompute(cart.couponCode, subtotal);
         couponDiscount = result.discount;
         freeShipping = result.freeShipping;
       } catch (err) {
-        await this.prisma.cart.update({
-          where: { id: cart.id },
-          data: { couponCode: null },
-        });
+        await this.prisma.cart.update({ where: { id: cart.id }, data: { couponCode: null } });
         appliedCouponCode = null;
         couponMessage =
           err instanceof BadRequestException
@@ -122,7 +147,7 @@ export class CartService {
       }
     }
 
-    const shippingFee = freeShipping ? 0 : 0;
+    const shippingFee = 0;
     const tax = 0;
     const discount = productDiscount + couponDiscount;
     const total = Math.max(0, subtotal - couponDiscount + shippingFee + tax);
@@ -146,15 +171,10 @@ export class CartService {
         total,
         youSave: discount,
       },
-      flags: {
-        hasPriceChange,
-        hasStockIssue,
-        freeShipping,
-      },
+      flags: { hasPriceChange, hasStockIssue, freeShipping },
     };
   }
 
-  // ---------------- GET cart ----------------
   async getCart(identity: CartIdentity) {
     const cart = await this.getOrCreateCart(identity);
     await this.touchCart(cart.id);
@@ -162,40 +182,67 @@ export class CartService {
   }
 
   // ---------------- ADD item ----------------
-  async addItem(identity: CartIdentity, productId: string, quantity: number) {
-    const product = await this.prisma.product.findUnique({
-      where: { id: productId },
-    });
-    if (!product || !product.isActive) {
+  async addItem(
+    identity: CartIdentity,
+    productId: string,
+    quantity: number,
+    variantId?: string,
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id: productId } });
+    if (!product || !product.isActive || product.archivedAt) {
       throw new NotFoundException('Product not found.');
     }
-
-    const cart = await this.getOrCreateCart(identity);
-    const currentUnitPrice = product.discountPrice ?? product.price;
-
-    const existingItem = await this.prisma.cartItem.findUnique({
-      where: { cartId_productId: { cartId: cart.id, productId } },
-    });
-
-    const desiredQuantity = (existingItem?.quantity ?? 0) + quantity;
-    if (desiredQuantity > product.stock) {
+    if (product.type === 'EXTERNAL') {
       throw new BadRequestException(
-        `Only ${product.stock} unit(s) of "${product.name}" available.`,
+        'This product is sold on an external site and cannot be added to the cart.',
       );
     }
 
-    if (existingItem) {
+    let variant: { id: string; stock: number; price: number; discountPrice: number | null } | null =
+      null;
+
+    if (product.type === 'VARIABLE') {
+      if (!variantId) throw new BadRequestException('Please choose an option.');
+      variant = await this.prisma.productVariant.findFirst({
+        where: { id: variantId, productId, isActive: true },
+      });
+      if (!variant) throw new NotFoundException('This option is not available.');
+    } else if (variantId) {
+      throw new BadRequestException('This product has no options.');
+    }
+
+    const isDigital = product.type === 'DIGITAL';
+    const stock = variant ? variant.stock : product.stock;
+    const unitPrice = variant
+      ? (variant.discountPrice ?? variant.price)
+      : (product.discountPrice ?? product.price);
+    const variantKey = variant?.id ?? '';
+
+    const cart = await this.getOrCreateCart(identity);
+
+    const existing = await this.prisma.cartItem.findUnique({
+      where: { cartId_productId_variantKey: { cartId: cart.id, productId, variantKey } },
+    });
+
+    const desired = isDigital ? 1 : (existing?.quantity ?? 0) + quantity;
+    if (!isDigital && desired > stock) {
+      throw new BadRequestException(`Only ${stock} unit(s) of "${product.name}" available.`);
+    }
+
+    if (existing) {
       await this.prisma.cartItem.update({
-        where: { id: existingItem.id },
-        data: { quantity: desiredQuantity, priceAtAdd: currentUnitPrice },
+        where: { id: existing.id },
+        data: { quantity: desired, priceAtAdd: unitPrice },
       });
     } else {
       await this.prisma.cartItem.create({
         data: {
           cartId: cart.id,
           productId,
-          quantity,
-          priceAtAdd: currentUnitPrice,
+          variantId: variant?.id ?? null,
+          variantKey,
+          quantity: desired,
+          priceAtAdd: unitPrice,
         },
       });
     }
@@ -204,21 +251,25 @@ export class CartService {
     return this.formatCart(cart.id);
   }
 
-  // ---------------- UPDATE quantity ----------------
-  async updateItem(identity: CartIdentity, productId: string, quantity: number) {
+  // ---------------- UPDATE quantity (cart-item id দিয়ে) ----------------
+  async updateItem(identity: CartIdentity, itemId: string, quantity: number) {
     const cart = await this.getOrCreateCart(identity);
 
-    const item = await this.prisma.cartItem.findUnique({
-      where: { cartId_productId: { cartId: cart.id, productId } },
-      include: { product: true },
+    const item = await this.prisma.cartItem.findFirst({
+      where: { id: itemId, cartId: cart.id },
+      include: { product: true, variant: true },
     });
-    if (!item) {
-      throw new NotFoundException('Item not found in cart.');
-    }
-    if (quantity > item.product.stock) {
-      throw new BadRequestException(
-        `Only ${item.product.stock} unit(s) of "${item.product.name}" available.`,
-      );
+    if (!item) throw new NotFoundException('Item not found in cart.');
+
+    if (item.product.type === 'DIGITAL') {
+      if (quantity > 1) {
+        throw new BadRequestException('Digital products can only be bought once per order.');
+      }
+    } else {
+      const stock = item.variant ? item.variant.stock : item.product.stock;
+      if (quantity > stock) {
+        throw new BadRequestException(`Only ${stock} unit(s) of "${item.product.name}" available.`);
+      }
     }
 
     await this.prisma.cartItem.update({ where: { id: item.id }, data: { quantity } });
@@ -227,22 +278,17 @@ export class CartService {
   }
 
   // ---------------- REMOVE item ----------------
-  async removeItem(identity: CartIdentity, productId: string) {
+  async removeItem(identity: CartIdentity, itemId: string) {
     const cart = await this.getOrCreateCart(identity);
 
-    const item = await this.prisma.cartItem.findUnique({
-      where: { cartId_productId: { cartId: cart.id, productId } },
-    });
-    if (!item) {
-      throw new NotFoundException('Item not found in cart.');
-    }
+    const item = await this.prisma.cartItem.findFirst({ where: { id: itemId, cartId: cart.id } });
+    if (!item) throw new NotFoundException('Item not found in cart.');
 
     await this.prisma.cartItem.delete({ where: { id: item.id } });
     await this.touchCart(cart.id);
     return this.formatCart(cart.id);
   }
 
-  // ---------------- CLEAR cart ----------------
   async clearCart(identity: CartIdentity) {
     const cart = await this.getOrCreateCart(identity);
     await this.prisma.cartItem.deleteMany({ where: { cartId: cart.id } });
@@ -250,7 +296,7 @@ export class CartService {
     return this.formatCart(cart.id);
   }
 
-  // ---------------- APPLY coupon ----------------
+  // ---------------- Coupon ----------------
   async applyCoupon(identity: CartIdentity, code: string) {
     const cart = await this.getOrCreateCart(identity);
     const subtotal = await this.calculateSubtotal(cart.id);
@@ -281,13 +327,9 @@ export class CartService {
     return this.formatCart(cart.id);
   }
 
-  // ---------------- REMOVE coupon ----------------
   async removeCoupon(identity: CartIdentity) {
     const cart = await this.getOrCreateCart(identity);
-    await this.prisma.cart.update({
-      where: { id: cart.id },
-      data: { couponCode: null },
-    });
+    await this.prisma.cart.update({ where: { id: cart.id }, data: { couponCode: null } });
     await this.touchCart(cart.id);
     return this.formatCart(cart.id);
   }
@@ -295,10 +337,12 @@ export class CartService {
   private async calculateSubtotal(cartId: string) {
     const items = await this.prisma.cartItem.findMany({
       where: { cartId },
-      include: { product: true },
+      include: { product: true, variant: true },
     });
     return items.reduce((sum, item) => {
-      const price = item.product.discountPrice ?? item.product.price;
+      const price = item.variant
+        ? (item.variant.discountPrice ?? item.variant.price)
+        : (item.product.discountPrice ?? item.product.price);
       return sum + price * item.quantity;
     }, 0);
   }
@@ -307,7 +351,7 @@ export class CartService {
   async mergeGuestCart(userId: string, guestToken: string) {
     const guestCart = await this.prisma.cart.findUnique({
       where: { guestToken },
-      include: { items: true },
+      include: { items: { include: { product: true } } },
     });
     if (!guestCart) {
       return this.getCart({ userId });
@@ -318,19 +362,28 @@ export class CartService {
     for (const item of guestCart.items) {
       const existing = await this.prisma.cartItem.findUnique({
         where: {
-          cartId_productId: { cartId: userCart.id, productId: item.productId },
+          cartId_productId_variantKey: {
+            cartId: userCart.id,
+            productId: item.productId,
+            variantKey: item.variantKey,
+          },
         },
       });
+
       if (existing) {
-        await this.prisma.cartItem.update({
-          where: { id: existing.id },
-          data: { quantity: existing.quantity + item.quantity },
-        });
+        if (item.product.type !== 'DIGITAL') {
+          await this.prisma.cartItem.update({
+            where: { id: existing.id },
+            data: { quantity: existing.quantity + item.quantity },
+          });
+        }
       } else {
         await this.prisma.cartItem.create({
           data: {
             cartId: userCart.id,
             productId: item.productId,
+            variantId: item.variantId,
+            variantKey: item.variantKey,
             quantity: item.quantity,
             priceAtAdd: item.priceAtAdd,
           },
@@ -350,7 +403,7 @@ export class CartService {
     return this.formatCart(userCart.id);
   }
 
-  // ---------------- CHECKOUT (Cart → Order conversion) ----------------
+  // ---------------- CHECKOUT (Cart → Order) ----------------
   private generateOrderNumber() {
     const time = Date.now().toString(36).toUpperCase();
     const rand = Math.random().toString(36).substring(2, 5).toUpperCase();
@@ -366,14 +419,12 @@ export class CartService {
         data: { status: 'CONVERTED' },
       });
       if (locked.count === 0) {
-        throw new BadRequestException(
-          'This cart is already being checked out or has no items.',
-        );
+        throw new BadRequestException('This cart is already being checked out or has no items.');
       }
 
       const items = await tx.cartItem.findMany({
         where: { cartId: cart.id },
-        include: { product: true },
+        include: { product: true, variant: { include: variantInclude } },
       });
 
       if (items.length === 0) {
@@ -381,49 +432,78 @@ export class CartService {
       }
 
       let subtotal = 0;
-      const orderItems: { productId: string; quantity: number; price: number }[] = [];
+      const orderItems: {
+        productId: string;
+        variantId: string | null;
+        variantLabel: string | null;
+        quantity: number;
+        price: number;
+      }[] = [];
 
       for (const item of items) {
-        if (!item.product.isActive) {
-          throw new BadRequestException(`"${item.product.name}" is no longer available.`);
+        const { product, variant } = item;
+
+        if (product.type === 'EXTERNAL') {
+          throw new BadRequestException(`"${product.name}" is sold on an external site.`);
         }
-        const unitPrice = item.product.discountPrice ?? item.product.price;
+        if (!product.isActive || product.archivedAt) {
+          throw new BadRequestException(`"${product.name}" is no longer available.`);
+        }
+        if (product.type === 'VARIABLE' && (!variant || !variant.isActive)) {
+          throw new BadRequestException(`The selected option of "${product.name}" is no longer available.`);
+        }
+
+        const unitPrice = variant
+          ? (variant.discountPrice ?? variant.price)
+          : (product.discountPrice ?? product.price);
         subtotal += unitPrice * item.quantity;
+
         orderItems.push({
           productId: item.productId,
+          variantId: item.variantId,
+          variantLabel: labelOf(variant),
           quantity: item.quantity,
           price: unitPrice,
         });
 
-        const updated = await tx.product.updateMany({
-          where: { id: item.productId, stock: { gte: item.quantity } },
-          data: { stock: { decrement: item.quantity } },
-        });
-        if (updated.count === 0) {
-          throw new BadRequestException(
-            `Not enough stock for "${item.product.name}".`,
-          );
+        if (product.type === 'DIGITAL') continue; // digital-এর stock নেই
+
+        if (variant) {
+          const updated = await tx.productVariant.updateMany({
+            where: { id: variant.id, stock: { gte: item.quantity } },
+            data: { stock: { decrement: item.quantity } },
+          });
+          if (updated.count === 0) {
+            throw new BadRequestException(`Not enough stock for "${product.name}".`);
+          }
+          await tx.product.update({
+            where: { id: product.id },
+            data: { stock: { decrement: item.quantity } },
+          });
+        } else {
+          const updated = await tx.product.updateMany({
+            where: { id: product.id, stock: { gte: item.quantity } },
+            data: { stock: { decrement: item.quantity } },
+          });
+          if (updated.count === 0) {
+            throw new BadRequestException(`Not enough stock for "${product.name}".`);
+          }
         }
       }
 
+      // ---- Coupon (checkout-এর সময় আবার যাচাই) ----
       let couponDiscount = 0;
       let appliedCoupon: { id: string } | null = null;
       let usedCouponCode: string | undefined;
 
       if (cart.couponCode) {
-        const coupon = await tx.coupon.findUnique({
-          where: { code: cart.couponCode },
-        });
+        const coupon = await tx.coupon.findUnique({ where: { code: cart.couponCode } });
         const now = new Date();
 
         let perUserOk = true;
         if (coupon?.perUserLimit) {
           const usedCount = await tx.order.count({
-            where: {
-              userId,
-              couponCode: coupon.code,
-              status: { not: 'CANCELLED' },
-            },
+            where: { userId, couponCode: coupon.code, status: { not: 'CANCELLED' } },
           });
           perUserOk = usedCount < coupon.perUserLimit;
         }
@@ -451,13 +531,13 @@ export class CartService {
         }
       }
 
+      // ---- Shipping: সব item digital হলে শিপিং লাগে না ----
+      const needsShipping = items.some((i) => i.product.type !== 'DIGITAL');
       let shippingFee = 0;
       let shippingMethodName: string | undefined;
 
-      if (dto.shippingMethodId) {
-        const method = await tx.shippingMethod.findUnique({
-          where: { id: dto.shippingMethodId },
-        });
+      if (needsShipping && dto.shippingMethodId) {
+        const method = await tx.shippingMethod.findUnique({ where: { id: dto.shippingMethodId } });
         if (method && method.isActive) {
           shippingFee = method.rate;
           shippingMethodName = method.name;
@@ -482,6 +562,13 @@ export class CartService {
         include: { items: { include: { product: true } } },
       });
 
+      // Digital product-এর জন্য download token তৈরি
+      for (const oi of order.items) {
+        if (oi.product.type === 'DIGITAL') {
+          await tx.digitalDownload.create({ data: { orderItemId: oi.id } });
+        }
+      }
+
       if (appliedCoupon) {
         await tx.coupon.update({
           where: { id: appliedCoupon.id },
@@ -490,49 +577,9 @@ export class CartService {
       }
 
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-      await tx.cart.update({
-        where: { id: cart.id },
-        data: { couponCode: null },
-      });
+      await tx.cart.update({ where: { id: cart.id }, data: { couponCode: null } });
 
       return order;
-    });
-  }
-
-  // ---------------- CANCEL (customer, own order only) ----------------
-  async cancelMyOrder(id: string, userId: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({
-        where: { id },
-        include: { items: true },
-      });
-
-      if (!order) {
-        throw new NotFoundException('Order not found.');
-      }
-
-      if (order.userId !== userId) {
-        throw new ForbiddenException('You cannot cancel this order.');
-      }
-
-      if (!['PENDING', 'PROCESSING'].includes(order.status)) {
-        throw new BadRequestException(
-          `Order cannot be cancelled once it is ${order.status.toLowerCase()}.`,
-        );
-      }
-
-      for (const item of order.items) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: { stock: { increment: item.quantity } },
-        });
-      }
-
-      return tx.order.update({
-        where: { id },
-        data: { status: 'CANCELLED' },
-        include: { items: true },
-      });
     });
   }
 }

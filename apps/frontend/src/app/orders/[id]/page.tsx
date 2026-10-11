@@ -10,11 +10,23 @@ type Order = {
   id: string;
   orderNumber: string;
   status: string;
+  isPaid: boolean;
   totalAmount: number;
+  shippingFee: number;
+  shippingMethodName: string | null;
   shippingAddress: string;
   shippingPhone: string;
-  items: { id: string; quantity: number; price: number; product: { name: string } }[];
+  items: {
+    id: string;
+    quantity: number;
+    price: number;
+    variantLabel: string | null;
+    product: { name: string; type: string };
+    downloads: { token: string }[];
+  }[];
 };
+
+const DOWNLOAD_READY = ['PROCESSING', 'SHIPPED', 'DELIVERED'];
 
 export default function OrderConfirmationPage() {
   const params = useParams<{ id: string }>();
@@ -34,12 +46,13 @@ export default function OrderConfirmationPage() {
     return (
       <div>
         <Navbar />
-        <div className="mx-auto max-w-2xl px-6 py-20 text-[var(--color-stone)]">
-          Loading…
-        </div>
+        <div className="mx-auto max-w-2xl px-6 py-20 text-[var(--color-stone)]">Loading…</div>
       </div>
     );
   }
+
+  const downloadsReady =
+    order.status !== 'CANCELLED' && (order.isPaid || DOWNLOAD_READY.includes(order.status));
 
   return (
     <div>
@@ -49,22 +62,49 @@ export default function OrderConfirmationPage() {
         <h1 className="mt-2 font-[var(--font-display)] text-3xl text-[var(--color-ink)]">
           {order.orderNumber}
         </h1>
-        <p className="mt-2 text-sm text-[var(--color-stone)]">
-          Status: {order.status}
-        </p>
+        <p className="mt-2 text-sm text-[var(--color-stone)]">Status: {order.status}</p>
 
         <div className="mt-8 divide-y divide-[var(--color-ink)]/10 border-y border-[var(--color-ink)]/10 text-left">
           {order.items.map((item) => (
-            <div key={item.id} className="flex justify-between py-3 text-sm">
-              <span>{item.product.name} × {item.quantity}</span>
-              <span>৳{item.price * item.quantity}</span>
+            <div key={item.id} className="py-3 text-sm">
+              <div className="flex justify-between">
+                <span>
+                  {item.product.name}
+                  {item.variantLabel && (
+                    <span className="text-[var(--color-stone)]"> ({item.variantLabel})</span>
+                  )}{' '}
+                  × {item.quantity}
+                </span>
+                <span>৳{item.price * item.quantity}</span>
+              </div>
+
+              {item.product.type === 'DIGITAL' && item.downloads[0] && (
+                <div className="mt-2">
+                  {downloadsReady ? (
+                    <a
+                      href={`${process.env.NEXT_PUBLIC_API_URL}/api/downloads/${item.downloads[0].token}`}
+                      className="text-[var(--color-marigold)] underline underline-offset-4"
+                    >
+                      Download file
+                    </a>
+                  ) : (
+                    <span className="text-xs text-[var(--color-stone)]">
+                      Download will be available once your order is confirmed.
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           ))}
         </div>
 
-        <p className="mt-4 text-right text-sm font-medium">
-          Total: ৳{order.totalAmount}
-        </p>
+        {order.shippingFee > 0 && (
+          <p className="mt-4 text-right text-sm text-[var(--color-stone)]">
+            Shipping{order.shippingMethodName ? ` (${order.shippingMethodName})` : ''}: ৳
+            {order.shippingFee}
+          </p>
+        )}
+        <p className="mt-2 text-right text-sm font-medium">Total: ৳{order.totalAmount}</p>
 
         <Link
           href="/"

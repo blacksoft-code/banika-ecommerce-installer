@@ -3,6 +3,8 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL;
 export type CartItem = {
   id: string;
   productId: string;
+  variantId: string | null;
+  variantLabel: string | null;
   name: string;
   image: string | null;
   unitPrice: number;
@@ -10,7 +12,7 @@ export type CartItem = {
   priceChanged: boolean;
   quantity: number;
   lineTotal: number;
-  availableStock: number;
+  availableStock: number | null;
   stockIssue: boolean;
 };
 
@@ -50,7 +52,7 @@ function getHeaders() {
 }
 
 async function cartFetch(path: string, options: RequestInit = {}) {
-   const res = await fetch(`${API_URL}/api${path}`, {
+  const res = await fetch(`${API_URL}/api${path}`, {
     ...options,
     headers: { ...getHeaders(), ...(options.headers ?? {}) },
     cache: 'no-store',
@@ -71,20 +73,20 @@ async function cartFetch(path: string, options: RequestInit = {}) {
 export const cartClient = {
   get: (): Promise<CartResponse> => cartFetch('/cart'),
 
-  addItem: (productId: string, quantity: number): Promise<CartResponse> =>
+  addItem: (productId: string, quantity: number, variantId?: string): Promise<CartResponse> =>
     cartFetch('/cart/items', {
       method: 'POST',
-      body: JSON.stringify({ productId, quantity }),
+      body: JSON.stringify({ productId, quantity, ...(variantId ? { variantId } : {}) }),
     }),
 
-  updateItem: (productId: string, quantity: number): Promise<CartResponse> =>
-    cartFetch(`/cart/items/${productId}`, {
+  updateItem: (itemId: string, quantity: number): Promise<CartResponse> =>
+    cartFetch(`/cart/items/${itemId}`, {
       method: 'PATCH',
       body: JSON.stringify({ quantity }),
     }),
 
-  removeItem: (productId: string): Promise<CartResponse> =>
-    cartFetch(`/cart/items/${productId}`, { method: 'DELETE' }),
+  removeItem: (itemId: string): Promise<CartResponse> =>
+    cartFetch(`/cart/items/${itemId}`, { method: 'DELETE' }),
 
   applyCoupon: (code: string): Promise<CartResponse> =>
     cartFetch('/cart/coupon', {
@@ -95,13 +97,12 @@ export const cartClient = {
   removeCoupon: (): Promise<CartResponse> =>
     cartFetch('/cart/coupon', { method: 'DELETE' }),
 
-    checkout: (data: {
-      shippingAddress: string;
-      shippingPhone: string;
-      paymentMethod?: string;
-      shippingMethodId?: string;
-    }) =>
-
+  checkout: (data: {
+    shippingAddress: string;
+    shippingPhone: string;
+    paymentMethod?: string;
+    shippingMethodId?: string;
+  }) =>
     cartFetch('/cart/checkout', {
       method: 'POST',
       body: JSON.stringify(data),

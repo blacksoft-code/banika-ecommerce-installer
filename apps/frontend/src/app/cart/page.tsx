@@ -113,7 +113,7 @@ export default function CartPage() {
                     <div className="mt-3 flex items-center gap-3">
                       <button
                         disabled={busy}
-                        onClick={() => updateQty(item.productId, item.quantity - 1)}
+                        onClick={() => updateQty(item.id, item.quantity - 1)}
                         className="h-7 w-7 border border-[var(--color-ink)]/20 text-sm"
                       >
                         −
@@ -121,14 +121,14 @@ export default function CartPage() {
                       <span className="text-sm">{item.quantity}</span>
                       <button
                         disabled={busy}
-                        onClick={() => updateQty(item.productId, item.quantity + 1)}
+                        onClick={() => updateQty(item.id, item.quantity + 1)}
                         className="h-7 w-7 border border-[var(--color-ink)]/20 text-sm"
                       >
                         +
                       </button>
                       <button
                         disabled={busy}
-                        onClick={() => removeItem(item.productId)}
+                        onClick={() => removeItem(item.id)}
                         className="ml-4 text-xs text-[var(--color-clay)] underline"
                       >
                         Remove

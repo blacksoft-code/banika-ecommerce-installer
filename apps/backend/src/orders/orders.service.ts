@@ -4,76 +4,43 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { OrderStatus } from '@prisma/client';
+import { OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateOrderDto } from './dto/create-order.dto';
 
 @Injectable()
 export class OrdersService {
   constructor(private prisma: PrismaService) {}
 
-  private generateOrderNumber() {
-    const time = Date.now().toString(36).toUpperCase();
-    const rand = Math.random().toString(36).substring(2, 5).toUpperCase();
-    return `ORD-${time}${rand}`;
-  }
-
-  // ---------------- CREATE ----------------
-  async create(userId: string, dto: CreateOrderDto) {
-    // একই প্রোডাক্ট দুইবার এলে quantity যোগ করে এক করে নিচ্ছি
-    const merged = new Map<string, number>();
-    for (const item of dto.items) {
-      merged.set(item.productId, (merged.get(item.productId) ?? 0) + item.quantity);
-    }
-
-    return this.prisma.$transaction(async (tx) => {
-      const products = await tx.product.findMany({
-        where: { id: { in: [...merged.keys()] }, isActive: true },
-      });
-
-      if (products.length !== merged.size) {
-        throw new BadRequestException('One or more products are unavailable.');
-      }
-
-      let totalAmount = 0;
-      const orderItems: { productId: string; quantity: number; price: number }[] = [];
-
-      for (const product of products) {
-        const quantity = merged.get(product.id)!;
-        const unitPrice = product.discountPrice ?? product.price;
-        totalAmount += unitPrice * quantity;
-        orderItems.push({ productId: product.id, quantity, price: unitPrice });
-
-        // stock কমানো — শর্তসহ, যাতে দুইজন একসাথে অর্ডার করলে stock মাইনাসে না যায়
-        const updated = await tx.product.updateMany({
-          where: { id: product.id, stock: { gte: quantity } },
-          data: { stock: { decrement: quantity } },
+  // ---------------- Stock ফেরত (cancel হলে) ----------------
+  private async restoreStock(
+    tx: Prisma.TransactionClient,
+    items: {
+      productId: string;
+      variantId: string | null;
+      quantity: number;
+      product: { type: string };
+    }[],
+  ) {
+    for (const item of items) {
+      if (item.product.type === 'DIGITAL' || item.product.type === 'EXTERNAL') continue;
+      if (item.variantId) {
+        await tx.productVariant.update({
+          where: { id: item.variantId },
+          data: { stock: { increment: item.quantity } },
         });
-        if (updated.count === 0) {
-          throw new BadRequestException(`Not enough stock for "${product.name}".`);
-        }
       }
-
-      return tx.order.create({
-        data: {
-          orderNumber: this.generateOrderNumber(),
-          userId,
-          totalAmount,
-          shippingAddress: dto.shippingAddress,
-          shippingPhone: dto.shippingPhone,
-          paymentMethod: dto.paymentMethod,
-          items: { create: orderItems },
-        },
-        include: { items: { include: { product: true } } },
+      await tx.product.update({
+        where: { id: item.productId },
+        data: { stock: { increment: item.quantity } },
       });
-    });
+    }
   }
 
   // ---------------- READ ----------------
   findMine(userId: string) {
     return this.prisma.order.findMany({
       where: { userId },
-      include: { items: { include: { product: true } } },
+      include: { items: { include: { product: true, downloads: true } } },
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -91,12 +58,11 @@ export class OrdersService {
   async findOne(id: string, user: { userId: string; role: string }) {
     const order = await this.prisma.order.findUnique({
       where: { id },
-      include: { items: { include: { product: true } } },
+      include: { items: { include: { product: true, downloads: true } } },
     });
     if (!order) {
       throw new NotFoundException('Order not found.');
     }
-    // নিজের অর্ডার ছাড়া অন্যেরটা শুধু ADMIN দেখতে পারবে
     if (user.role !== 'ADMIN' && order.userId !== user.userId) {
       throw new ForbiddenException('You cannot access this order.');
     }
@@ -108,7 +74,7 @@ export class OrdersService {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id },
-        include: { items: true },
+        include: { items: { include: { product: true } } },
       });
       if (!order) {
         throw new NotFoundException('Order not found.');
@@ -120,14 +86,8 @@ export class OrdersService {
         throw new BadRequestException('A cancelled order cannot be changed.');
       }
 
-      // Cancel করলে stock ফেরত যাবে
       if (status === 'CANCELLED') {
-        for (const item of order.items) {
-          await tx.product.update({
-            where: { id: item.productId },
-            data: { stock: { increment: item.quantity } },
-          });
-        }
+        await this.restoreStock(tx, order.items);
       }
 
       return tx.order.update({
@@ -138,34 +98,27 @@ export class OrdersService {
     });
   }
 
-    // ---------------- CANCEL (customer, own order only) ----------------
+  // ---------------- CANCEL (customer, নিজের order) ----------------
   async cancelMyOrder(id: string, userId: string) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id },
-        include: { items: true },
+        include: { items: { include: { product: true } } },
       });
 
       if (!order) {
         throw new NotFoundException('Order not found.');
       }
-
       if (order.userId !== userId) {
         throw new ForbiddenException('You cannot cancel this order.');
       }
-
       if (!['PENDING', 'PROCESSING'].includes(order.status)) {
         throw new BadRequestException(
           `Order cannot be cancelled once it is ${order.status.toLowerCase()}.`,
         );
       }
 
-      for (const item of order.items) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: { stock: { increment: item.quantity } },
-        });
-      }
+      await this.restoreStock(tx, order.items);
 
       return tx.order.update({
         where: { id },
@@ -175,7 +128,7 @@ export class OrdersService {
     });
   }
 
-    // ---------------- Admin Dashboard Analytics ----------------
+  // ---------------- Admin Dashboard Analytics ----------------
   async getStats() {
     const [totalOrders, pendingOrders, revenueAgg, statusGroups, lowStockCount] =
       await Promise.all([
@@ -185,11 +138,10 @@ export class OrdersService {
           where: { status: { not: 'CANCELLED' } },
           _sum: { totalAmount: true },
         }),
-        this.prisma.order.groupBy({
-          by: ['status'],
-          _count: { _all: true },
+        this.prisma.order.groupBy({ by: ['status'], _count: { _all: true } }),
+        this.prisma.product.count({
+          where: { stock: { lt: 10 }, type: { in: ['SIMPLE', 'VARIABLE'] }, archivedAt: null },
         }),
-        this.prisma.product.count({ where: { stock: { lt: 10 } } }),
       ]);
 
     const totalRevenue = revenueAgg._sum.totalAmount ?? 0;
@@ -198,7 +150,6 @@ export class OrdersService {
       .reduce((sum, g) => sum + g._count._all, 0);
     const averageOrderValue = nonCancelledCount > 0 ? totalRevenue / nonCancelledCount : 0;
 
-    // শেষ ৭ দিনের revenue — দিনভিত্তিক breakdown
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
     sevenDaysAgo.setHours(0, 0, 0, 0);
@@ -225,12 +176,8 @@ export class OrdersService {
       pendingOrders,
       averageOrderValue,
       lowStockCount,
-      ordersByStatus: statusGroups.map((g) => ({
-        status: g.status,
-        count: g._count._all,
-      })),
+      ordersByStatus: statusGroups.map((g) => ({ status: g.status, count: g._count._all })),
       revenueByDay,
     };
   }
-  //last brac
 }

@@ -26,4 +26,19 @@ export class UpdateSettingsDto {
   @IsOptional()
   @IsString()
   businessInfo?: string;
+
+  @ApiPropertyOptional({ example: 'http://localhost:3000/uploads/favicon.png' })
+  @IsOptional()
+  @IsString()
+  favicon?: string;
+
+  @ApiPropertyOptional({ example: 'Shop quality everyday essentials at honest prices.' })
+  @IsOptional()
+  @IsString()
+  metaDescription?: string;
+
+  @ApiPropertyOptional({ example: 'online store, bangladesh, essentials' })
+  @IsOptional()
+  @IsString()
+  metaKeywords?: string;
 }

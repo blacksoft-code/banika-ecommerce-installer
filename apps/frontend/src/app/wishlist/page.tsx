@@ -13,6 +13,7 @@ type WishlistItem = {
     id: string;
     name: string;
     slug: string;
+    type: string;
     price: number;
     discountPrice: number | null;
     images: string[];
@@ -106,12 +107,22 @@ export default function WishlistPage() {
                     ৳{item.product.discountPrice ?? item.product.price}
                   </p>
                 </div>
-                <button
-                  onClick={() => moveToCart(item.productId)}
-                  className="text-sm text-[var(--color-ink)] underline"
-                >
-                  Move to cart
-                </button>
+                
+                  {item.product.type === 'VARIABLE' || item.product.type === 'EXTERNAL' ? (
+                    <Link
+                      href={`/products/${item.product.slug}`}
+                      className="text-sm text-[var(--color-ink)] underline"
+                    >
+                      View product
+                    </Link>
+                  ) : (
+                    <button
+                      onClick={() => moveToCart(item.productId)}
+                      className="text-sm text-[var(--color-ink)] underline"
+                    >
+                      Move to cart
+                    </button>
+                  )}
                 <button
                   onClick={() => remove(item.productId)}
                   className="text-sm text-[var(--color-clay)] underline"

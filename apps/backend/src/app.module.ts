@@ -15,6 +15,9 @@ import { ShippingMethodsModule } from './shipping-methods/shipping-methods.modul
 import { WishlistModule } from './wishlist/wishlist.module';
 import { ThemesModule } from './themes/themes.module';
 import { SettingsModule } from './settings/settings.module';
+import { BrandsModule } from './brands/brands.module';
+import { AttributesModule } from './attributes/attributes.module';
+import { DownloadsModule } from './downloads/downloads.module';
 
 @Module({
   imports: [
@@ -31,7 +34,10 @@ import { SettingsModule } from './settings/settings.module';
     ShippingMethodsModule,
     WishlistModule,
     ThemesModule,
-    SettingsModule
+    SettingsModule,
+    BrandsModule,
+    AttributesModule,
+    DownloadsModule
   ],
   controllers: [AppController],
   providers: [AppService],

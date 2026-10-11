@@ -72,33 +72,34 @@ export class CartController {
       identity,
       dto.productId,
       dto.quantity,
+      dto.variantId,
     );
     return this.attachGuestToken(res, result);
   }
 
   @ApiHeader({ name: 'x-guest-token', required: false })
   @UseGuards(OptionalJwtAuthGuard)
-  @Patch('items/:productId')
+  @Patch('items/:itemId')
   async updateItem(
     @Req() req: OptionalAuthRequest,
     @Headers('x-guest-token') guestToken: string | undefined,
-    @Param('productId') productId: string,
+    @Param('itemId') itemId: string,
     @Body() dto: UpdateCartItemDto,
   ) {
     const identity = this.resolveIdentity(req, guestToken);
-    return this.cartService.updateItem(identity, productId, dto.quantity);
+    return this.cartService.updateItem(identity, itemId, dto.quantity);
   }
 
-  @ApiHeader({ name: 'x-guest-token', required: false })
+   @ApiHeader({ name: 'x-guest-token', required: false })
   @UseGuards(OptionalJwtAuthGuard)
-  @Delete('items/:productId')
+  @Delete('items/:itemId')
   async removeItem(
     @Req() req: OptionalAuthRequest,
     @Headers('x-guest-token') guestToken: string | undefined,
-    @Param('productId') productId: string,
+    @Param('itemId') itemId: string,
   ) {
     const identity = this.resolveIdentity(req, guestToken);
-    return this.cartService.removeItem(identity, productId);
+    return this.cartService.removeItem(identity, itemId);
   }
 
   @ApiHeader({ name: 'x-guest-token', required: false })
