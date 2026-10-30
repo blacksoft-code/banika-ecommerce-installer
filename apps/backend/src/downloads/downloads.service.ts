@@ -21,13 +21,11 @@ export class DownloadsService {
 
     const { order, product } = download.orderItem;
 
-    if (order.status === 'CANCELLED') {
-      throw new ForbiddenException('This order was cancelled.');
+    if (order.status === 'CANCELLED' || order.status === 'REFUNDED') {
+      throw new ForbiddenException('This order was cancelled or refunded.');
     }
     if (!order.isPaid && !ELIGIBLE_STATUSES.includes(order.status)) {
-      throw new ForbiddenException(
-        'Your download will be available once the order is confirmed.',
-      );
+      throw new ForbiddenException('Your download will be available once the order is confirmed.');
     }
     if (download.expiresAt && download.expiresAt < new Date()) {
       throw new ForbiddenException('This download link has expired.');

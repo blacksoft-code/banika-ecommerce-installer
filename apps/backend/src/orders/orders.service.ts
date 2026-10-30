@@ -4,37 +4,19 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { OrderStatus, Prisma } from '@prisma/client';
+import { OrderStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { InventoryService } from '../inventory/inventory.service';
+import { RefundOrderDto } from './dto/refund-order.dto';
+
+const CONFIRMED_STATUSES: OrderStatus[] = ['PROCESSING', 'SHIPPED', 'DELIVERED'];
 
 @Injectable()
 export class OrdersService {
-  constructor(private prisma: PrismaService) {}
-
-  // ---------------- Stock ফেরত (cancel হলে) ----------------
-  private async restoreStock(
-    tx: Prisma.TransactionClient,
-    items: {
-      productId: string;
-      variantId: string | null;
-      quantity: number;
-      product: { type: string };
-    }[],
-  ) {
-    for (const item of items) {
-      if (item.product.type === 'DIGITAL' || item.product.type === 'EXTERNAL') continue;
-      if (item.variantId) {
-        await tx.productVariant.update({
-          where: { id: item.variantId },
-          data: { stock: { increment: item.quantity } },
-        });
-      }
-      await tx.product.update({
-        where: { id: item.productId },
-        data: { stock: { increment: item.quantity } },
-      });
-    }
-  }
+  constructor(
+    private prisma: PrismaService,
+    private inventory: InventoryService,
+  ) {}
 
   // ---------------- READ ----------------
   findMine(userId: string) {
@@ -71,61 +53,139 @@ export class OrdersService {
 
   // ---------------- UPDATE STATUS (admin) ----------------
   async updateStatus(id: string, status: OrderStatus) {
-    return this.prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({
-        where: { id },
-        include: { items: { include: { product: true } } },
-      });
-      if (!order) {
-        throw new NotFoundException('Order not found.');
-      }
-      if (order.status === status) {
-        return order;
-      }
-      if (order.status === 'CANCELLED') {
-        throw new BadRequestException('A cancelled order cannot be changed.');
-      }
+    if (status === 'REFUNDED') {
+      throw new BadRequestException('Use the refund action to refund an order.');
+    }
 
-      if (status === 'CANCELLED') {
-        await this.restoreStock(tx, order.items);
-      }
+    return this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({ where: { id } });
+        if (!order) {
+          throw new NotFoundException('Order not found.');
+        }
+        if (order.status === status) {
+          return order;
+        }
+        if (order.status === 'CANCELLED') {
+          throw new BadRequestException('A cancelled order cannot be changed.');
+        }
+        if (order.status === 'REFUNDED') {
+          throw new BadRequestException('A refunded order cannot be changed.');
+        }
 
-      return tx.order.update({
-        where: { id },
-        data: { status },
-        include: { items: true },
-      });
-    });
+        if (status === 'CANCELLED') {
+          await this.inventory.releaseOrderStock(tx, id, 'CANCEL_RESTOCK');
+          return tx.order.update({
+            where: { id },
+            data: { status, cancelReason: 'Cancelled by admin' },
+            include: { items: true },
+          });
+        }
+
+        // Confirm করলে reservation আসল deduct-এ রূপ নেয়
+        if (CONFIRMED_STATUSES.includes(status)) {
+          await this.inventory.convertReservations(tx, id);
+        }
+
+        return tx.order.update({
+          where: { id },
+          data: { status },
+          include: { items: true },
+        });
+      },
+      { timeout: 15000 },
+    );
   }
 
   // ---------------- CANCEL (customer, নিজের order) ----------------
   async cancelMyOrder(id: string, userId: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({
-        where: { id },
-        include: { items: { include: { product: true } } },
-      });
+    return this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({ where: { id } });
 
-      if (!order) {
-        throw new NotFoundException('Order not found.');
-      }
-      if (order.userId !== userId) {
-        throw new ForbiddenException('You cannot cancel this order.');
-      }
-      if (!['PENDING', 'PROCESSING'].includes(order.status)) {
-        throw new BadRequestException(
-          `Order cannot be cancelled once it is ${order.status.toLowerCase()}.`,
-        );
-      }
+        if (!order) {
+          throw new NotFoundException('Order not found.');
+        }
+        if (order.userId !== userId) {
+          throw new ForbiddenException('You cannot cancel this order.');
+        }
+        if (!['PENDING', 'PROCESSING'].includes(order.status)) {
+          throw new BadRequestException(
+            `Order cannot be cancelled once it is ${order.status.toLowerCase()}.`,
+          );
+        }
 
-      await this.restoreStock(tx, order.items);
+        await this.inventory.releaseOrderStock(tx, id, 'CANCEL_RESTOCK');
 
-      return tx.order.update({
-        where: { id },
-        data: { status: 'CANCELLED' },
-        include: { items: true },
-      });
-    });
+        return tx.order.update({
+          where: { id },
+          data: { status: 'CANCELLED', cancelReason: 'Cancelled by customer' },
+          include: { items: true },
+        });
+      },
+      { timeout: 15000 },
+    );
+  }
+
+  // ---------------- MARK PAID (payment confirmation) ----------------
+  async markPaid(id: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({ where: { id } });
+        if (!order) {
+          throw new NotFoundException('Order not found.');
+        }
+        if (order.status === 'CANCELLED' || order.status === 'REFUNDED') {
+          throw new BadRequestException('A cancelled or refunded order cannot be marked as paid.');
+        }
+        if (order.isPaid) {
+          return order;
+        }
+
+        // PAYMENT mode হলে এখানেই reservation → আসল stock deduct
+        await this.inventory.convertReservations(tx, id);
+
+        return tx.order.update({
+          where: { id },
+          data: { isPaid: true, paidAt: new Date() },
+          include: { items: true },
+        });
+      },
+      { timeout: 15000 },
+    );
+  }
+
+  // ---------------- REFUND (admin) ----------------
+  async refund(id: string, dto: RefundOrderDto) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({ where: { id } });
+        if (!order) {
+          throw new NotFoundException('Order not found.');
+        }
+        if (order.status === 'CANCELLED') {
+          throw new BadRequestException('A cancelled order cannot be refunded.');
+        }
+        if (order.status === 'REFUNDED') {
+          throw new BadRequestException('This order is already refunded.');
+        }
+
+        await this.inventory.releaseOrderStock(tx, id, 'REFUND_RESTOCK', {
+          restock: dto.restock ?? true,
+        });
+
+        return tx.order.update({
+          where: { id },
+          data: {
+            status: 'REFUNDED',
+            refundedAt: new Date(),
+            refundReason: dto.reason?.trim() || null,
+          },
+          include: { items: true },
+        });
+      },
+      { timeout: 15000 },
+    );
   }
 
   // ---------------- Admin Dashboard Analytics ----------------
@@ -135,27 +195,25 @@ export class OrdersService {
         this.prisma.order.count(),
         this.prisma.order.count({ where: { status: 'PENDING' } }),
         this.prisma.order.aggregate({
-          where: { status: { not: 'CANCELLED' } },
+          where: { status: { notIn: ['CANCELLED', 'REFUNDED'] } },
           _sum: { totalAmount: true },
         }),
         this.prisma.order.groupBy({ by: ['status'], _count: { _all: true } }),
-        this.prisma.product.count({
-          where: { stock: { lt: 10 }, type: { in: ['SIMPLE', 'VARIABLE'] }, archivedAt: null },
-        }),
+        this.inventory.openAlertCount(),
       ]);
 
     const totalRevenue = revenueAgg._sum.totalAmount ?? 0;
-    const nonCancelledCount = statusGroups
-      .filter((g) => g.status !== 'CANCELLED')
+    const countedOrders = statusGroups
+      .filter((g) => g.status !== 'CANCELLED' && g.status !== 'REFUNDED')
       .reduce((sum, g) => sum + g._count._all, 0);
-    const averageOrderValue = nonCancelledCount > 0 ? totalRevenue / nonCancelledCount : 0;
+    const averageOrderValue = countedOrders > 0 ? totalRevenue / countedOrders : 0;
 
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
     sevenDaysAgo.setHours(0, 0, 0, 0);
 
     const recentOrders = await this.prisma.order.findMany({
-      where: { createdAt: { gte: sevenDaysAgo }, status: { not: 'CANCELLED' } },
+      where: { createdAt: { gte: sevenDaysAgo }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
       select: { totalAmount: true, createdAt: true },
     });
 

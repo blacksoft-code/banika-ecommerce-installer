@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CouponsService } from '../coupons/coupons.service';
+import { InventoryService } from '../inventory/inventory.service';
 import { CheckoutDto } from './dto/checkout.dto';
 
 type CartIdentity = { userId?: string; guestToken?: string };
@@ -26,6 +27,7 @@ export class CartService {
   constructor(
     private prisma: PrismaService,
     private couponsService: CouponsService,
+    private inventory: InventoryService,
   ) {}
 
   private async getOrCreateCart(identity: CartIdentity) {
@@ -43,9 +45,7 @@ export class CartService {
     }
 
     let guestToken = identity.guestToken;
-    let cart = guestToken
-      ? await this.prisma.cart.findUnique({ where: { guestToken } })
-      : null;
+    let cart = guestToken ? await this.prisma.cart.findUnique({ where: { guestToken } }) : null;
 
     if (!cart) {
       guestToken = randomUUID();
@@ -74,56 +74,57 @@ export class CartService {
     });
     if (!cart) throw new NotFoundException('Cart not found.');
 
-    let subtotal = 0;
-    let originalTotal = 0;
-    let hasPriceChange = false;
-    let hasStockIssue = false;
+    const rows = await Promise.all(
+      cart.items.map(async (item) => {
+        const { product, variant } = item;
+        const isDigital = product.type === 'DIGITAL';
+        const label = labelOf(variant);
 
-    const items = cart.items.map((item) => {
-      const { product, variant } = item;
-      const isDigital = product.type === 'DIGITAL';
-      const label = labelOf(variant);
+        const unitPrice = variant
+          ? (variant.discountPrice ?? variant.price)
+          : (product.discountPrice ?? product.price);
+        const originalUnit = variant ? variant.price : product.price;
 
-      const currentUnitPrice = variant
-        ? (variant.discountPrice ?? variant.price)
-        : (product.discountPrice ?? product.price);
-      const originalUnit = variant ? variant.price : product.price;
+        const unavailable =
+          !product.isActive || !!product.archivedAt || (!!variant && !variant.isActive);
 
-      const unavailable =
-        !product.isActive || !!product.archivedAt || (!!variant && !variant.isActive);
-      const available = isDigital
-        ? null
-        : unavailable
-          ? 0
-          : variant
-            ? variant.stock
-            : product.stock;
+        // reservation বাদ দিয়ে আসলে যতটা কেনা যাবে
+        const available = isDigital
+          ? null
+          : unavailable
+            ? 0
+            : await this.inventory.available(this.prisma, item.productId, item.variantId);
 
-      const priceChanged = item.priceAtAdd !== currentUnitPrice;
-      if (priceChanged) hasPriceChange = true;
+        const priceChanged = item.priceAtAdd !== unitPrice;
+        const stockIssue = !isDigital && item.quantity > (available ?? 0);
 
-      const stockIssue = !isDigital && item.quantity > (available ?? 0);
-      if (stockIssue) hasStockIssue = true;
+        return {
+          line: unitPrice * item.quantity,
+          original: originalUnit * item.quantity,
+          view: {
+            id: item.id,
+            productId: item.productId,
+            variantId: item.variantId,
+            variantLabel: label,
+            name: label ? `${product.name} (${label})` : product.name,
+            image: variant?.image ?? product.images[0] ?? null,
+            unitPrice,
+            priceAtAdd: item.priceAtAdd,
+            priceChanged,
+            quantity: item.quantity,
+            lineTotal: unitPrice * item.quantity,
+            availableStock: available,
+            stockIssue,
+          },
+        };
+      }),
+    );
 
-      subtotal += currentUnitPrice * item.quantity;
-      originalTotal += originalUnit * item.quantity;
-
-      return {
-        id: item.id,
-        productId: item.productId,
-        variantId: item.variantId,
-        variantLabel: label,
-        name: label ? `${product.name} (${label})` : product.name,
-        image: variant?.image ?? product.images[0] ?? null,
-        unitPrice: currentUnitPrice,
-        priceAtAdd: item.priceAtAdd,
-        priceChanged,
-        quantity: item.quantity,
-        lineTotal: currentUnitPrice * item.quantity,
-        availableStock: available,
-        stockIssue,
-      };
-    });
+    const items = rows.map((r) => r.view);
+    const subtotal = rows.reduce((sum, r) => sum + r.line, 0);
+    const originalTotal = rows.reduce((sum, r) => sum + r.original, 0);
+    const hasPriceChange = items.some((i) => i.priceChanged);
+    const hasStockIssue = items.some((i) => i.stockIssue);
 
     const productDiscount = Math.max(0, originalTotal - subtotal);
 
@@ -182,12 +183,7 @@ export class CartService {
   }
 
   // ---------------- ADD item ----------------
-  async addItem(
-    identity: CartIdentity,
-    productId: string,
-    quantity: number,
-    variantId?: string,
-  ) {
+  async addItem(identity: CartIdentity, productId: string, quantity: number, variantId?: string) {
     const product = await this.prisma.product.findUnique({ where: { id: productId } });
     if (!product || !product.isActive || product.archivedAt) {
       throw new NotFoundException('Product not found.');
@@ -198,8 +194,7 @@ export class CartService {
       );
     }
 
-    let variant: { id: string; stock: number; price: number; discountPrice: number | null } | null =
-      null;
+    let variant: { id: string; price: number; discountPrice: number | null } | null = null;
 
     if (product.type === 'VARIABLE') {
       if (!variantId) throw new BadRequestException('Please choose an option.');
@@ -212,7 +207,6 @@ export class CartService {
     }
 
     const isDigital = product.type === 'DIGITAL';
-    const stock = variant ? variant.stock : product.stock;
     const unitPrice = variant
       ? (variant.discountPrice ?? variant.price)
       : (product.discountPrice ?? product.price);
@@ -225,8 +219,14 @@ export class CartService {
     });
 
     const desired = isDigital ? 1 : (existing?.quantity ?? 0) + quantity;
-    if (!isDigital && desired > stock) {
-      throw new BadRequestException(`Only ${stock} unit(s) of "${product.name}" available.`);
+
+    if (!isDigital) {
+      const available = await this.inventory.available(this.prisma, productId, variant?.id ?? null);
+      if (desired > available) {
+        throw new BadRequestException(
+          `Only ${available} unit(s) of "${product.name}" available.`,
+        );
+      }
     }
 
     if (existing) {
@@ -257,7 +257,7 @@ export class CartService {
 
     const item = await this.prisma.cartItem.findFirst({
       where: { id: itemId, cartId: cart.id },
-      include: { product: true, variant: true },
+      include: { product: true },
     });
     if (!item) throw new NotFoundException('Item not found in cart.');
 
@@ -266,9 +266,11 @@ export class CartService {
         throw new BadRequestException('Digital products can only be bought once per order.');
       }
     } else {
-      const stock = item.variant ? item.variant.stock : item.product.stock;
-      if (quantity > stock) {
-        throw new BadRequestException(`Only ${stock} unit(s) of "${item.product.name}" available.`);
+      const available = await this.inventory.available(this.prisma, item.productId, item.variantId);
+      if (quantity > available) {
+        throw new BadRequestException(
+          `Only ${available} unit(s) of "${item.product.name}" available.`,
+        );
       }
     }
 
@@ -308,7 +310,7 @@ export class CartService {
         where: {
           userId: identity.userId,
           couponCode: coupon.code,
-          status: { not: 'CANCELLED' },
+          status: { notIn: ['CANCELLED', 'REFUNDED'] },
         },
       });
       if (usedCount >= coupon.perUserLimit) {
@@ -413,173 +415,186 @@ export class CartService {
   async checkout(userId: string, dto: CheckoutDto) {
     const cart = await this.getOrCreateCart({ userId });
 
-    return this.prisma.$transaction(async (tx) => {
-      const locked = await tx.cart.updateMany({
-        where: { id: cart.id, status: 'ACTIVE' },
-        data: { status: 'CONVERTED' },
-      });
-      if (locked.count === 0) {
-        throw new BadRequestException('This cart is already being checked out or has no items.');
-      }
-
-      const items = await tx.cartItem.findMany({
-        where: { cartId: cart.id },
-        include: { product: true, variant: { include: variantInclude } },
-      });
-
-      if (items.length === 0) {
-        throw new BadRequestException('Your cart is empty.');
-      }
-
-      let subtotal = 0;
-      const orderItems: {
-        productId: string;
-        variantId: string | null;
-        variantLabel: string | null;
-        quantity: number;
-        price: number;
-      }[] = [];
-
-      for (const item of items) {
-        const { product, variant } = item;
-
-        if (product.type === 'EXTERNAL') {
-          throw new BadRequestException(`"${product.name}" is sold on an external site.`);
-        }
-        if (!product.isActive || product.archivedAt) {
-          throw new BadRequestException(`"${product.name}" is no longer available.`);
-        }
-        if (product.type === 'VARIABLE' && (!variant || !variant.isActive)) {
-          throw new BadRequestException(`The selected option of "${product.name}" is no longer available.`);
+    return this.prisma.$transaction(
+      async (tx) => {
+        const locked = await tx.cart.updateMany({
+          where: { id: cart.id, status: 'ACTIVE' },
+          data: { status: 'CONVERTED' },
+        });
+        if (locked.count === 0) {
+          throw new BadRequestException('This cart is already being checked out or has no items.');
         }
 
-        const unitPrice = variant
-          ? (variant.discountPrice ?? variant.price)
-          : (product.discountPrice ?? product.price);
-        subtotal += unitPrice * item.quantity;
-
-        orderItems.push({
-          productId: item.productId,
-          variantId: item.variantId,
-          variantLabel: labelOf(variant),
-          quantity: item.quantity,
-          price: unitPrice,
+        const items = await tx.cartItem.findMany({
+          where: { cartId: cart.id },
+          include: { product: true, variant: { include: variantInclude } },
         });
 
-        if (product.type === 'DIGITAL') continue; // digital-এর stock নেই
-
-        if (variant) {
-          const updated = await tx.productVariant.updateMany({
-            where: { id: variant.id, stock: { gte: item.quantity } },
-            data: { stock: { decrement: item.quantity } },
-          });
-          if (updated.count === 0) {
-            throw new BadRequestException(`Not enough stock for "${product.name}".`);
-          }
-          await tx.product.update({
-            where: { id: product.id },
-            data: { stock: { decrement: item.quantity } },
-          });
-        } else {
-          const updated = await tx.product.updateMany({
-            where: { id: product.id, stock: { gte: item.quantity } },
-            data: { stock: { decrement: item.quantity } },
-          });
-          if (updated.count === 0) {
-            throw new BadRequestException(`Not enough stock for "${product.name}".`);
-          }
-        }
-      }
-
-      // ---- Coupon (checkout-এর সময় আবার যাচাই) ----
-      let couponDiscount = 0;
-      let appliedCoupon: { id: string } | null = null;
-      let usedCouponCode: string | undefined;
-
-      if (cart.couponCode) {
-        const coupon = await tx.coupon.findUnique({ where: { code: cart.couponCode } });
-        const now = new Date();
-
-        let perUserOk = true;
-        if (coupon?.perUserLimit) {
-          const usedCount = await tx.order.count({
-            where: { userId, couponCode: coupon.code, status: { not: 'CANCELLED' } },
-          });
-          perUserOk = usedCount < coupon.perUserLimit;
+        if (items.length === 0) {
+          throw new BadRequestException('Your cart is empty.');
         }
 
-        const valid =
-          coupon &&
-          coupon.isActive &&
-          perUserOk &&
-          (!coupon.startsAt || coupon.startsAt <= now) &&
-          (!coupon.expiresAt || coupon.expiresAt >= now) &&
-          (!coupon.usageLimit || coupon.usedCount < coupon.usageLimit) &&
-          (!coupon.minOrderAmount || subtotal >= coupon.minOrderAmount);
+        const settings = await this.inventory.getSettings(tx);
+        const mode = settings.stockDeductionMode;
 
-        if (valid && coupon) {
-          if (coupon.type === 'PERCENTAGE') {
-            couponDiscount = (subtotal * coupon.value) / 100;
-            if (coupon.maxDiscount) {
-              couponDiscount = Math.min(couponDiscount, coupon.maxDiscount);
+        // ---- যাচাই + দাম হিসাব (stock এখনো ছোঁয়া হয়নি) ----
+        let subtotal = 0;
+        const orderItems: {
+          productId: string;
+          variantId: string | null;
+          variantLabel: string | null;
+          quantity: number;
+          price: number;
+        }[] = [];
+
+        for (const item of items) {
+          const { product, variant } = item;
+
+          if (product.type === 'EXTERNAL') {
+            throw new BadRequestException(`"${product.name}" is sold on an external site.`);
+          }
+          if (!product.isActive || product.archivedAt) {
+            throw new BadRequestException(`"${product.name}" is no longer available.`);
+          }
+          if (product.type === 'VARIABLE' && (!variant || !variant.isActive)) {
+            throw new BadRequestException(
+              `The selected option of "${product.name}" is no longer available.`,
+            );
+          }
+
+          const unitPrice = variant
+            ? (variant.discountPrice ?? variant.price)
+            : (product.discountPrice ?? product.price);
+          subtotal += unitPrice * item.quantity;
+
+          orderItems.push({
+            productId: item.productId,
+            variantId: item.variantId,
+            variantLabel: labelOf(variant),
+            quantity: item.quantity,
+            price: unitPrice,
+          });
+        }
+
+        // ---- Coupon (checkout-এর সময় আবার যাচাই) ----
+        let couponDiscount = 0;
+        let appliedCoupon: { id: string } | null = null;
+        let usedCouponCode: string | undefined;
+
+        if (cart.couponCode) {
+          const coupon = await tx.coupon.findUnique({ where: { code: cart.couponCode } });
+          const now = new Date();
+
+          let perUserOk = true;
+          if (coupon?.perUserLimit) {
+            const usedCount = await tx.order.count({
+              where: {
+                userId,
+                couponCode: coupon.code,
+                status: { notIn: ['CANCELLED', 'REFUNDED'] },
+              },
+            });
+            perUserOk = usedCount < coupon.perUserLimit;
+          }
+
+          const valid =
+            coupon &&
+            coupon.isActive &&
+            perUserOk &&
+            (!coupon.startsAt || coupon.startsAt <= now) &&
+            (!coupon.expiresAt || coupon.expiresAt >= now) &&
+            (!coupon.usageLimit || coupon.usedCount < coupon.usageLimit) &&
+            (!coupon.minOrderAmount || subtotal >= coupon.minOrderAmount);
+
+          if (valid && coupon) {
+            if (coupon.type === 'PERCENTAGE') {
+              couponDiscount = (subtotal * coupon.value) / 100;
+              if (coupon.maxDiscount) {
+                couponDiscount = Math.min(couponDiscount, coupon.maxDiscount);
+              }
+            } else if (coupon.type === 'FIXED') {
+              couponDiscount = Math.min(coupon.value, subtotal);
             }
-          } else if (coupon.type === 'FIXED') {
-            couponDiscount = Math.min(coupon.value, subtotal);
+            appliedCoupon = { id: coupon.id };
+            usedCouponCode = coupon.code;
           }
-          appliedCoupon = { id: coupon.id };
-          usedCouponCode = coupon.code;
         }
-      }
 
-      // ---- Shipping: সব item digital হলে শিপিং লাগে না ----
-      const needsShipping = items.some((i) => i.product.type !== 'DIGITAL');
-      let shippingFee = 0;
-      let shippingMethodName: string | undefined;
+        // ---- Shipping: সব item digital হলে শিপিং লাগে না ----
+        const needsShipping = items.some((i) => i.product.type !== 'DIGITAL');
+        let shippingFee = 0;
+        let shippingMethodName: string | undefined;
 
-      if (needsShipping && dto.shippingMethodId) {
-        const method = await tx.shippingMethod.findUnique({ where: { id: dto.shippingMethodId } });
-        if (method && method.isActive) {
-          shippingFee = method.rate;
-          shippingMethodName = method.name;
+        if (needsShipping && dto.shippingMethodId) {
+          const method = await tx.shippingMethod.findUnique({
+            where: { id: dto.shippingMethodId },
+          });
+          if (method && method.isActive) {
+            shippingFee = method.rate;
+            shippingMethodName = method.name;
+          }
         }
-      }
 
-      const totalAmount = Math.max(0, subtotal - couponDiscount) + shippingFee;
+        const totalAmount = Math.max(0, subtotal - couponDiscount) + shippingFee;
 
-      const order = await tx.order.create({
-        data: {
-          orderNumber: this.generateOrderNumber(),
-          userId,
-          totalAmount,
-          shippingFee,
-          shippingMethodName,
-          couponCode: usedCouponCode,
-          shippingAddress: dto.shippingAddress,
-          shippingPhone: dto.shippingPhone,
-          paymentMethod: dto.paymentMethod,
-          items: { create: orderItems },
-        },
-        include: { items: { include: { product: true } } },
-      });
+        // ---- Reservation-এর মেয়াদ: শুধু online payment-এর order-এর জন্য ----
+        const online = !!dto.paymentMethod && dto.paymentMethod !== 'COD';
+        const expiresAt =
+          mode === 'PAYMENT' && online && settings.reservationTimeoutMinutes > 0
+            ? new Date(Date.now() + settings.reservationTimeoutMinutes * 60_000)
+            : null;
 
-      // Digital product-এর জন্য download token তৈরি
-      for (const oi of order.items) {
-        if (oi.product.type === 'DIGITAL') {
-          await tx.digitalDownload.create({ data: { orderItemId: oi.id } });
-        }
-      }
-
-      if (appliedCoupon) {
-        await tx.coupon.update({
-          where: { id: appliedCoupon.id },
-          data: { usedCount: { increment: 1 } },
+        const order = await tx.order.create({
+          data: {
+            orderNumber: this.generateOrderNumber(),
+            userId,
+            totalAmount,
+            shippingFee,
+            shippingMethodName,
+            couponCode: usedCouponCode,
+            shippingAddress: dto.shippingAddress,
+            shippingPhone: dto.shippingPhone,
+            paymentMethod: dto.paymentMethod,
+            stockDeducted: mode === 'CHECKOUT',
+            items: { create: orderItems },
+          },
+          include: { items: { include: { product: true } } },
         });
-      }
 
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-      await tx.cart.update({ where: { id: cart.id }, data: { couponCode: null } });
+        // ---- Stock: deduct (CHECKOUT mode) অথবা reserve (PAYMENT mode) ----
+        for (const item of items) {
+          if (item.product.type !== 'SIMPLE' && item.product.type !== 'VARIABLE') continue;
+          await this.inventory.claim(tx, {
+            productId: item.productId,
+            variantId: item.variantId,
+            quantity: item.quantity,
+            orderId: order.id,
+            label: item.product.name,
+            mode,
+            expiresAt,
+          });
+        }
 
-      return order;
-    });
+        // Digital product-এর জন্য download token
+        for (const oi of order.items) {
+          if (oi.product.type === 'DIGITAL') {
+            await tx.digitalDownload.create({ data: { orderItemId: oi.id } });
+          }
+        }
+
+        if (appliedCoupon) {
+          await tx.coupon.update({
+            where: { id: appliedCoupon.id },
+            data: { usedCount: { increment: 1 } },
+          });
+        }
+
+        await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+        await tx.cart.update({ where: { id: cart.id }, data: { couponCode: null } });
+
+        return order;
+      },
+      { timeout: 20000 },
+    );
   }
 }

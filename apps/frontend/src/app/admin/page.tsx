@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { adminFetch } from '@/lib/admin-client';
 
 type Stats = {
@@ -35,14 +36,9 @@ export default function AdminDashboard() {
 
   return (
     <div>
-      <h1 className="font-[var(--font-display)] text-2xl text-[var(--color-ink)]">
-        Dashboard
-      </h1>
-      <p className="mt-2 text-sm text-[var(--color-stone)]">
-        A quick look at how the store is doing.
-      </p>
+      <h1 className="font-[var(--font-display)] text-2xl text-[var(--color-ink)]">Dashboard</h1>
+      <p className="mt-2 text-sm text-[var(--color-stone)]">A quick look at how the store is doing.</p>
 
-      {/* Stat cards */}
       <div className="mt-8 grid grid-cols-2 gap-4 sm:grid-cols-4">
         <StatCard label="Total revenue" value={`৳${stats.totalRevenue.toLocaleString()}`} />
         <StatCard label="Total orders" value={String(stats.totalOrders)} />
@@ -55,11 +51,13 @@ export default function AdminDashboard() {
 
       {stats.lowStockCount > 0 && (
         <p className="mt-6 border-l-2 border-[var(--color-clay)] pl-3 text-sm text-[var(--color-clay)]">
-          {stats.lowStockCount} product(s) are running low on stock (under 10 units).
+          {stats.lowStockCount} item(s) are at or below their low-stock level.{' '}
+          <Link href="/admin/inventory" className="underline">
+            Review inventory
+          </Link>
         </p>
       )}
 
-      {/* Revenue bar chart (last 7 days) */}
       <div className="mt-10">
         <h2 className="font-[var(--font-display)] text-lg text-[var(--color-ink)]">
           Revenue — last 7 days
@@ -70,9 +68,7 @@ export default function AdminDashboard() {
               <div className="flex w-full flex-1 items-end">
                 <div
                   className="w-full bg-[var(--color-marigold)]"
-                  style={{
-                    height: `${Math.max(4, (d.total / maxDay) * 100)}%`,
-                  }}
+                  style={{ height: `${Math.max(4, (d.total / maxDay) * 100)}%` }}
                   title={`৳${d.total}`}
                 />
               </div>
@@ -84,7 +80,6 @@ export default function AdminDashboard() {
         </div>
       </div>
 
-      {/* Orders by status */}
       <div className="mt-10">
         <h2 className="font-[var(--font-display)] text-lg text-[var(--color-ink)]">
           Orders by status
@@ -93,7 +88,7 @@ export default function AdminDashboard() {
           {stats.ordersByStatus.map((s) => (
             <div key={s.status}>
               <p className="text-[var(--color-stone)]">{s.status}</p>
-              <p className="mt-1 text-xl font-[var(--font-display)] text-[var(--color-ink)]">
+              <p className="mt-1 font-[var(--font-display)] text-xl text-[var(--color-ink)]">
                 {s.count}
               </p>
             </div>

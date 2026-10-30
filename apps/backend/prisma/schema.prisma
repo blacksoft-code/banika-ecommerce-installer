@@ -7,7 +7,9 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// ----------------------------
 // ENUMS
+// ----------------------------
 
 enum UserRole {
   ADMIN
@@ -20,6 +22,7 @@ enum OrderStatus {
   SHIPPED
   DELIVERED
   CANCELLED
+  REFUNDED
 }
 
 enum PaymentGatewayType {
@@ -30,6 +33,18 @@ enum PaymentGatewayType {
   COD
 }
 
+enum CartStatus {
+  ACTIVE
+  CONVERTED
+  ABANDONED
+}
+
+enum CouponType {
+  PERCENTAGE
+  FIXED
+  FREE_SHIPPING
+}
+
 enum ProductType {
   SIMPLE
   VARIABLE
@@ -37,48 +52,73 @@ enum ProductType {
   EXTERNAL
 }
 
+enum StockDeductionMode {
+  CHECKOUT
+  PAYMENT
+}
+
+enum StockMovementType {
+  ADJUSTMENT
+  SALE
+  CANCEL_RESTOCK
+  REFUND_RESTOCK
+  TIMEOUT_RESTOCK
+}
+
+enum ReservationStatus {
+  ACTIVE
+  CONVERTED
+  RELEASED
+  EXPIRED
+}
+
+enum AlertStatus {
+  OPEN
+  RESOLVED
+}
+
 // ----------------------------
 // USER
 // ----------------------------
 
 model User {
-  id        String   @id @default(uuid())
+  id        String         @id @default(uuid())
   name      String
-  email     String   @unique
+  email     String         @unique
   password  String
-  role      UserRole @default(CUSTOMER)
+  role      UserRole       @default(CUSTOMER)
   phone     String?
   orders    Order[]
   cart      Cart?
-
   wishlist  WishlistItem[]
-
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
 }
 
 // ----------------------------
-// SETTINGS (store config + install lock)
+// SETTINGS (store config + install lock + inventory rules)
 // ----------------------------
 
 model Settings {
-  id              String   @id @default(uuid())
-  isInstalled     Boolean  @default(false)
-  businessName    String?
-  businessLogo    String?
-  businessEmail   String?
-  businessPhone   String?
-  businessInfo    String?
-  favicon         String?
-  metaDescription String?
-  metaKeywords    String?
-  activeTheme     String   @default("default")
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  id                        String             @id @default(uuid())
+  isInstalled               Boolean            @default(false)
+  businessName              String?
+  businessLogo              String?
+  businessEmail             String?
+  businessPhone             String?
+  businessInfo              String?
+  favicon                   String?
+  metaDescription           String?
+  metaKeywords              String?
+  activeTheme               String             @default("default")
+  stockDeductionMode        StockDeductionMode @default(CHECKOUT)
+  reservationTimeoutMinutes Int                @default(60)
+  createdAt                 DateTime           @default(now())
+  updatedAt                 DateTime           @updatedAt
 }
 
 // ----------------------------
-// CATEGORY & PRODUCT
+// CATEGORY, BRAND & PRODUCT
 // ----------------------------
 
 model Category {
@@ -94,59 +134,118 @@ model Category {
   updatedAt DateTime   @updatedAt
 }
 
+model Brand {
+  id        String    @id @default(uuid())
+  name      String
+  slug      String    @unique
+  logo      String?
+  isActive  Boolean   @default(true)
+  products  Product[]
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}
+
 model Product {
-  id                 String           @id @default(uuid())
-  type               ProductType      @default(SIMPLE)
+  id                 String             @id @default(uuid())
+  type               ProductType        @default(SIMPLE)
   name               String
-  slug               String           @unique
-  sku                String?          @unique
+  slug               String             @unique
+  sku                String?            @unique
   shortDescription   String?
   description        String?
   price              Float
   discountPrice      Float?
-  stock              Int              @default(0)
-  lowStockThreshold  Int              @default(5)
+  stock              Int                @default(0)
+  lowStockThreshold  Int                @default(5)
   weight             Float?
   images             String[]
-  isActive           Boolean          @default(true)
+  isActive           Boolean            @default(true)
   archivedAt         DateTime?
   externalUrl        String?
   externalButtonText String?
   digitalFileUrl     String?
   downloadLimit      Int?
   categoryId         String
-  category           Category         @relation(fields: [categoryId], references: [id])
+  category           Category           @relation(fields: [categoryId], references: [id])
   brandId            String?
-  brand              Brand?           @relation(fields: [brandId], references: [id])
+  brand              Brand?             @relation(fields: [brandId], references: [id])
   variants           ProductVariant[]
   orderItems         OrderItem[]
   cartItems          CartItem[]
   wishlistedBy       WishlistItem[]
-  createdAt          DateTime         @default(now())
-  updatedAt          DateTime         @updatedAt
+  stockMovements     StockMovement[]
+  stockAlerts        StockAlert[]
+  stockReservations  StockReservation[]
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+}
+
+// ----------------------------
+// ATTRIBUTES & VARIANTS (Variable Product)
+// ----------------------------
+
+model Attribute {
+  id        String           @id @default(uuid())
+  name      String           @unique
+  values    AttributeValue[]
+  createdAt DateTime         @default(now())
+}
+
+model AttributeValue {
+  id           String             @id @default(uuid())
+  attributeId  String
+  attribute    Attribute          @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+  value        String
+  colorHex     String?
+  variantLinks VariantAttribute[]
+
+  @@unique([attributeId, value])
+}
+
+model ProductVariant {
+  id                String             @id @default(uuid())
+  productId         String
+  product           Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku               String?            @unique
+  price             Float
+  discountPrice     Float?
+  stock             Int                @default(0)
+  image             String?
+  isActive          Boolean            @default(true)
+  attributes        VariantAttribute[]
+  cartItems         CartItem[]
+  orderItems        OrderItem[]
+  stockMovements    StockMovement[]
+  stockAlerts       StockAlert[]
+  stockReservations StockReservation[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+}
+
+model VariantAttribute {
+  variantId        String
+  variant          ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  attributeValueId String
+  attributeValue   AttributeValue @relation(fields: [attributeValueId], references: [id])
+
+  @@id([variantId, attributeValueId])
 }
 
 // ----------------------------
 // CART (pre-checkout)
 // ----------------------------
 
-enum CartStatus {
-  ACTIVE
-  CONVERTED
-  ABANDONED
-}
-
 model Cart {
-  id         String     @id @default(uuid())
-  userId     String?    @unique
-  user       User?      @relation(fields: [userId], references: [id])
-  guestToken String?    @unique
-  status     CartStatus @default(ACTIVE)
-  couponCode String?
-  items      CartItem[]
-  lastActivityAt DateTime @default(now())
-  createdAt  DateTime   @default(now())
-  updatedAt  DateTime   @updatedAt
+  id             String     @id @default(uuid())
+  userId         String?    @unique
+  user           User?      @relation(fields: [userId], references: [id])
+  guestToken     String?    @unique
+  status         CartStatus @default(ACTIVE)
+  couponCode     String?
+  items          CartItem[]
+  lastActivityAt DateTime   @default(now())
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
 }
 
 model CartItem {
@@ -177,11 +276,9 @@ model WishlistItem {
   @@unique([userId, productId])
 }
 
-enum CouponType {
-  PERCENTAGE
-  FIXED
-  FREE_SHIPPING
-}
+// ----------------------------
+// COUPON & SHIPPING
+// ----------------------------
 
 model Coupon {
   id             String     @id @default(uuid())
@@ -209,27 +306,35 @@ model ShippingMethod {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
+
 // ----------------------------
 // ORDER
 // ----------------------------
 
 model Order {
-  id                 String      @id @default(uuid())
-  orderNumber        String      @unique
+  id                 String             @id @default(uuid())
+  orderNumber        String             @unique
   userId             String
-  user               User        @relation(fields: [userId], references: [id])
-  status              OrderStatus @default(PENDING)
-  totalAmount         Float
-  shippingFee         Float       @default(0)
-  shippingMethodName  String?
-  couponCode          String?
-  shippingAddress     String
-  shippingPhone       String
-  paymentMethod       String?
-  isPaid              Boolean     @default(false)
-  items               OrderItem[]
-  createdAt           DateTime    @default(now())
-  updatedAt           DateTime    @updatedAt
+  user               User               @relation(fields: [userId], references: [id])
+  status             OrderStatus        @default(PENDING)
+  totalAmount        Float
+  shippingFee        Float              @default(0)
+  shippingMethodName String?
+  couponCode         String?
+  shippingAddress    String
+  shippingPhone      String
+  paymentMethod      String?
+  isPaid             Boolean            @default(false)
+  paidAt             DateTime?
+  stockDeducted      Boolean            @default(true)
+  cancelReason       String?
+  refundedAt         DateTime?
+  refundReason       String?
+  items              OrderItem[]
+  reservations       StockReservation[]
+  stockMovements     StockMovement[]
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
 }
 
 model OrderItem {
@@ -244,6 +349,75 @@ model OrderItem {
   quantity     Int
   price        Float
   downloads    DigitalDownload[]
+}
+
+// ----------------------------
+// DIGITAL PRODUCT DOWNLOADS
+// ----------------------------
+
+model DigitalDownload {
+  id            String    @id @default(uuid())
+  orderItemId   String
+  orderItem     OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  token         String    @unique @default(uuid())
+  downloadCount Int       @default(0)
+  expiresAt     DateTime?
+  createdAt     DateTime  @default(now())
+}
+
+// ----------------------------
+// INVENTORY
+// ----------------------------
+
+model StockMovement {
+  id         String            @id @default(uuid())
+  productId  String
+  product    Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId  String?
+  variant    ProductVariant?   @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  type       StockMovementType
+  change     Int
+  stockAfter Int
+  reason     String?
+  orderId    String?
+  order      Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  actorId    String?
+  createdAt  DateTime          @default(now())
+
+  @@index([productId, createdAt])
+}
+
+model StockReservation {
+  id        String            @id @default(uuid())
+  orderId   String
+  order     Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String?
+  variant   ProductVariant?   @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  quantity  Int
+  status    ReservationStatus @default(ACTIVE)
+  expiresAt DateTime?
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  @@index([productId, variantId, status])
+  @@index([orderId])
+}
+
+model StockAlert {
+  id         String          @id @default(uuid())
+  productId  String
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId  String?
+  variant    ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  stock      Int
+  threshold  Int
+  status     AlertStatus     @default(OPEN)
+  createdAt  DateTime        @default(now())
+  resolvedAt DateTime?
+
+  @@index([status])
 }
 
 // ----------------------------
@@ -283,81 +457,4 @@ model Media {
   fileName  String?
   fileType  String?
   createdAt DateTime @default(now())
-}
-
-// ----------------------------
-// BRAND
-// ----------------------------
-
-model Brand {
-  id        String    @id @default(uuid())
-  name      String
-  slug      String    @unique
-  logo      String?
-  isActive  Boolean   @default(true)
-  products  Product[]
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-}
-
-// ----------------------------
-// ATTRIBUTES & VARIANTS (Variable Product)
-// ----------------------------
-
-model Attribute {
-  id        String           @id @default(uuid())
-  name      String           @unique
-  values    AttributeValue[]
-  createdAt DateTime         @default(now())
-}
-
-model AttributeValue {
-  id           String             @id @default(uuid())
-  attributeId  String
-  attribute    Attribute          @relation(fields: [attributeId], references: [id], onDelete: Cascade)
-  value        String
-  colorHex     String?
-  variantLinks VariantAttribute[]
-
-  @@unique([attributeId, value])
-}
-
-model ProductVariant {
-  id            String             @id @default(uuid())
-  productId     String
-  product       Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
-  sku           String?            @unique
-  price         Float
-  discountPrice Float?
-  stock         Int                @default(0)
-  image         String?
-  isActive      Boolean            @default(true)
-  attributes    VariantAttribute[]
-  cartItems     CartItem[]
-  orderItems    OrderItem[]
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
-}
-
-model VariantAttribute {
-  variantId        String
-  variant          ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
-  attributeValueId String
-  attributeValue   AttributeValue @relation(fields: [attributeValueId], references: [id])
-
-  @@id([variantId, attributeValueId])
-}
-
-// ----------------------------
-// DIGITAL PRODUCT DOWNLOADS
-// ----------------------------
-
-model DigitalDownload {
-  id            String    @id @default(uuid())
-  orderItemId   String
-  orderItem     OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
-  token         String    @unique @default(uuid())
-  downloadCount Int       @default(0)
-  expiresAt     DateTime?
-  createdAt     DateTime  @default(now())
 }

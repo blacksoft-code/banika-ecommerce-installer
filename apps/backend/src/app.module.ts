@@ -18,6 +18,7 @@ import { SettingsModule } from './settings/settings.module';
 import { BrandsModule } from './brands/brands.module';
 import { AttributesModule } from './attributes/attributes.module';
 import { DownloadsModule } from './downloads/downloads.module';
+import { InventoryModule } from './inventory/inventory.module';
 
 @Module({
   imports: [
@@ -37,7 +38,8 @@ import { DownloadsModule } from './downloads/downloads.module';
     SettingsModule,
     BrandsModule,
     AttributesModule,
-    DownloadsModule
+    DownloadsModule,
+    InventoryModule,
   ],
   controllers: [AppController],
   providers: [AppService],

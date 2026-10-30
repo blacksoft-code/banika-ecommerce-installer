@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, ProductType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { InventoryService } from '../inventory/inventory.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { SyncVariantsDto } from './dto/sync-variants.dto';
@@ -23,7 +24,10 @@ type ListQuery = {
 
 @Injectable()
 export class ProductsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private inventory: InventoryService,
+  ) {}
 
   // ---------------- Helpers ----------------
   private toNumber(value?: string) {
@@ -32,10 +36,7 @@ export class ProductsService {
     return Number.isFinite(n) ? n : undefined;
   }
 
-  private async assertUnique(
-    data: { slug?: string; sku?: string | null },
-    excludeId?: string,
-  ) {
+  private async assertUnique(data: { slug?: string; sku?: string | null }, excludeId?: string) {
     if (data.slug) {
       const existing = await this.prisma.product.findUnique({ where: { slug: data.slug } });
       if (existing && existing.id !== excludeId) {
@@ -66,20 +67,63 @@ export class ProductsService {
   async create(dto: CreateProductDto) {
     await this.assertUnique({ slug: dto.slug, sku: dto.sku });
     this.assertTypeRules(dto.type, dto);
-    return this.prisma.product.create({ data: dto });
+
+    const product = await this.prisma.product.create({ data: dto });
+
+    // Simple product-এর শুরুর stock inventory log-এ রাখা
+    if (product.type === 'SIMPLE') {
+      await this.inventory.recordChange(this.prisma, {
+        productId: product.id,
+        variantId: null,
+        change: product.stock,
+        stockAfter: product.stock,
+        type: 'ADJUSTMENT',
+        reason: 'Initial stock',
+      });
+    }
+
+    return product;
   }
 
   async update(id: string, dto: UpdateProductDto) {
     const existing = await this.findOne(id);
     await this.assertUnique({ slug: dto.slug, sku: dto.sku }, id);
 
-    this.assertTypeRules(dto.type ?? existing.type, {
+    const effectiveType = dto.type ?? existing.type;
+    this.assertTypeRules(effectiveType, {
       externalUrl: dto.externalUrl !== undefined ? dto.externalUrl : existing.externalUrl,
       digitalFileUrl:
         dto.digitalFileUrl !== undefined ? dto.digitalFileUrl : existing.digitalFileUrl,
     });
 
-    return this.prisma.product.update({ where: { id }, data: dto });
+    // stock শুধু SIMPLE product-এ সরাসরি বদলায়; Variable-এ variant থেকে আসে
+    const tracksDirectStock = effectiveType === 'SIMPLE';
+    const { stock, ...withoutStock } = dto;
+    const data = tracksDirectStock ? dto : withoutStock;
+
+    const updated = await this.prisma.product.update({ where: { id }, data });
+
+    if (tracksDirectStock && stock !== undefined && stock !== existing.stock) {
+      await this.inventory.recordChange(this.prisma, {
+        productId: id,
+        variantId: null,
+        change: stock - existing.stock,
+        stockAfter: stock,
+        type: 'ADJUSTMENT',
+        reason: 'Edited in product form',
+      });
+    } else if (tracksDirectStock && dto.lowStockThreshold !== undefined) {
+      // threshold বদলালে alert আবার মিলিয়ে নেওয়া
+      await this.inventory.recordChange(this.prisma, {
+        productId: id,
+        variantId: null,
+        change: 0,
+        stockAfter: updated.stock,
+        type: 'ADJUSTMENT',
+      });
+    }
+
+    return updated;
   }
 
   // ---------------- Storefront (public) ----------------
@@ -164,7 +208,24 @@ export class ProductsService {
     if (!product || !product.isActive || product.archivedAt) {
       throw new NotFoundException('Product not found.');
     }
-    return product;
+
+    // reserved stock বাদ দিয়ে "কেনা যাবে এমন" stock দেখানো
+    const grouped = await this.prisma.stockReservation.groupBy({
+      by: ['variantId'],
+      where: { productId: product.id, ...this.inventory.activeReservationWhere() },
+      _sum: { quantity: true },
+    });
+    const reservedFor = (variantId: string | null) =>
+      grouped.find((g) => (g.variantId ?? null) === variantId)?._sum.quantity ?? 0;
+
+    return {
+      ...product,
+      stock: Math.max(0, product.stock - reservedFor(null)),
+      variants: product.variants.map((v) => ({
+        ...v,
+        stock: Math.max(0, v.stock - reservedFor(v.id)),
+      })),
+    };
   }
 
   async suggest(query: string) {
@@ -294,72 +355,102 @@ export class ProductsService {
       }
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.productVariant.findMany({ where: { productId } });
-      const incomingIds = new Set(dto.variants.filter((v) => v.id).map((v) => v.id as string));
+    await this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.productVariant.findMany({ where: { productId } });
+        const incomingIds = new Set(dto.variants.filter((v) => v.id).map((v) => v.id as string));
 
-      // তালিকা থেকে বাদ পড়া variant: order থাকলে disable, না থাকলে delete
-      for (const old of existing) {
-        if (incomingIds.has(old.id)) continue;
-        await tx.cartItem.deleteMany({ where: { variantId: old.id } });
-        const used = await tx.orderItem.count({ where: { variantId: old.id } });
-        if (used > 0) {
-          await tx.productVariant.update({ where: { id: old.id }, data: { isActive: false } });
-        } else {
-          await tx.productVariant.delete({ where: { id: old.id } });
-        }
-      }
-
-      for (const v of dto.variants) {
-        const data = {
-          sku: v.sku ?? null,
-          price: v.price,
-          discountPrice: v.discountPrice ?? null,
-          stock: v.stock,
-          image: v.image ?? null,
-          isActive: v.isActive ?? true,
-        };
-
-        if (v.id) {
-          if (!existing.some((e) => e.id === v.id)) {
-            throw new BadRequestException('A variant does not belong to this product.');
-          }
-          await tx.productVariant.update({ where: { id: v.id }, data });
-          await tx.variantAttribute.deleteMany({ where: { variantId: v.id } });
-          await tx.variantAttribute.createMany({
-            data: v.attributeValueIds.map((attributeValueId) => ({
-              variantId: v.id as string,
-              attributeValueId,
-            })),
+        // তালিকা থেকে বাদ পড়া variant: order থাকলে disable, না থাকলে delete
+        for (const old of existing) {
+          if (incomingIds.has(old.id)) continue;
+          await tx.cartItem.deleteMany({ where: { variantId: old.id } });
+          await tx.stockAlert.updateMany({
+            where: { variantId: old.id, status: 'OPEN' },
+            data: { status: 'RESOLVED', resolvedAt: new Date() },
           });
-        } else {
-          await tx.productVariant.create({
-            data: {
-              ...data,
-              productId,
-              attributes: {
-                create: v.attributeValueIds.map((attributeValueId) => ({ attributeValueId })),
+          const used = await tx.orderItem.count({ where: { variantId: old.id } });
+          if (used > 0) {
+            await tx.productVariant.update({ where: { id: old.id }, data: { isActive: false } });
+          } else {
+            await tx.productVariant.delete({ where: { id: old.id } });
+          }
+        }
+
+        for (const v of dto.variants) {
+          const data = {
+            sku: v.sku ?? null,
+            price: v.price,
+            discountPrice: v.discountPrice ?? null,
+            stock: v.stock,
+            image: v.image ?? null,
+            isActive: v.isActive ?? true,
+          };
+
+          if (v.id) {
+            const before = existing.find((e) => e.id === v.id);
+            if (!before) {
+              throw new BadRequestException('A variant does not belong to this product.');
+            }
+            await tx.productVariant.update({ where: { id: v.id }, data });
+            await tx.variantAttribute.deleteMany({ where: { variantId: v.id } });
+            await tx.variantAttribute.createMany({
+              data: v.attributeValueIds.map((attributeValueId) => ({
+                variantId: v.id as string,
+                attributeValueId,
+              })),
+            });
+
+            if (data.isActive) {
+              await this.inventory.recordChange(tx, {
+                productId,
+                variantId: v.id,
+                change: v.stock - before.stock,
+                stockAfter: v.stock,
+                type: 'ADJUSTMENT',
+                reason: 'Edited in product form',
+              });
+            }
+          } else {
+            const created = await tx.productVariant.create({
+              data: {
+                ...data,
+                productId,
+                attributes: {
+                  create: v.attributeValueIds.map((attributeValueId) => ({ attributeValueId })),
+                },
               },
+            });
+
+            if (created.isActive) {
+              await this.inventory.recordChange(tx, {
+                productId,
+                variantId: created.id,
+                change: created.stock,
+                stockAfter: created.stock,
+                type: 'ADJUSTMENT',
+                reason: 'Initial stock',
+              });
+            }
+          }
+        }
+
+        // Product-এর দাম ও stock variant থেকে হিসাব করে বসানো
+        const active = await tx.productVariant.findMany({ where: { productId, isActive: true } });
+        if (active.length > 0) {
+          await tx.product.update({
+            where: { id: productId },
+            data: {
+              price: Math.min(...active.map((a) => a.discountPrice ?? a.price)),
+              discountPrice: null,
+              stock: active.reduce((sum, a) => sum + a.stock, 0),
             },
           });
+        } else {
+          await tx.product.update({ where: { id: productId }, data: { stock: 0 } });
         }
-      }
-
-      // Product-এর দাম ও stock variant থেকে হিসাব করে বসানো
-      const active = await tx.productVariant.findMany({ where: { productId, isActive: true } });
-      if (active.length > 0) {
-        await tx.product.update({
-          where: { id: productId },
-          data: {
-            price: Math.min(...active.map((a) => a.discountPrice ?? a.price)),
-            discountPrice: null,
-            stock: active.reduce((sum, a) => sum + a.stock, 0),
-          },
-        });
-      } else {
-        await tx.product.update({ where: { id: productId }, data: { stock: 0 } });
-      }
-    });
+      },
+      { timeout: 20000 },
+    );
 
     return this.findVariants(productId);
   }

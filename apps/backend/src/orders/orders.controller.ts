@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Patch, Req, UseGuards } from '@nestjs/com
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { OrdersService } from './orders.service';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
+import { RefundOrderDto } from './dto/refund-order.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators';
@@ -49,5 +50,20 @@ export class OrdersController {
   @Patch(':id/status')
   updateStatus(@Param('id') id: string, @Body() dto: UpdateOrderStatusDto) {
     return this.ordersService.updateStatus(id, dto.status);
+  }
+
+  // Payment confirm (পরে gateway webhook-ও এই মেথডই ডাকবে)
+  @UseGuards(RolesGuard)
+  @Roles('ADMIN')
+  @Patch(':id/mark-paid')
+  markPaid(@Param('id') id: string) {
+    return this.ordersService.markPaid(id);
+  }
+
+  @UseGuards(RolesGuard)
+  @Roles('ADMIN')
+  @Patch(':id/refund')
+  refund(@Param('id') id: string, @Body() dto: RefundOrderDto) {
+    return this.ordersService.refund(id, dto);
   }
 }
