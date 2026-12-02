@@ -19,6 +19,7 @@ import { BrandsModule } from './brands/brands.module';
 import { AttributesModule } from './attributes/attributes.module';
 import { DownloadsModule } from './downloads/downloads.module';
 import { InventoryModule } from './inventory/inventory.module';
+import { BlogModule } from './blog/blog.module';
 
 @Module({
   imports: [
@@ -40,6 +41,7 @@ import { InventoryModule } from './inventory/inventory.module';
     AttributesModule,
     DownloadsModule,
     InventoryModule,
+    BlogModule,
   ],
   controllers: [AppController],
   providers: [AppService],

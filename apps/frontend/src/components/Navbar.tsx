@@ -66,12 +66,11 @@ export function Navbar() {
           setShowDropdown(true);
         })
         .catch(() => {});
-    }, 250); // ২৫০ms debounce — প্রতিটা key-stroke-এ API কল না করে, টাইপিং থামার পর কল করে
+    }, 250);
 
     return () => clearTimeout(timer);
   }, [query]);
 
-  // বক্সের বাইরে ক্লিক করলে dropdown বন্ধ
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
@@ -186,6 +185,9 @@ export function Navbar() {
         </div>
 
         <nav className="flex items-center gap-6 text-sm">
+          <Link href="/blog" className="text-[var(--color-ink)] hover:text-[var(--color-marigold)]">
+            Blog
+          </Link>
           <Link href="/cart" className="text-[var(--color-ink)] hover:text-[var(--color-marigold)]">
             Cart
           </Link>

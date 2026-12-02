@@ -77,6 +77,17 @@ enum AlertStatus {
   RESOLVED
 }
 
+enum BlogPostStatus {
+  DRAFT
+  PUBLISHED
+}
+
+enum BlogLayout {
+  STANDARD
+  WIDE
+  MINIMAL
+}
+
 // ----------------------------
 // USER
 // ----------------------------
@@ -91,6 +102,7 @@ model User {
   orders    Order[]
   cart      Cart?
   wishlist  WishlistItem[]
+  blogPosts BlogPost[]
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
 }
@@ -457,4 +469,50 @@ model Media {
   fileName  String?
   fileType  String?
   createdAt DateTime @default(now())
+}
+
+// ----------------------------
+// BLOG
+// ----------------------------
+
+model BlogCategory {
+  id          String     @id @default(uuid())
+  name        String
+  slug        String     @unique
+  description String?
+  posts       BlogPost[]
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+}
+
+model BlogTag {
+  id        String     @id @default(uuid())
+  name      String
+  slug      String     @unique
+  posts     BlogPost[]
+  createdAt DateTime   @default(now())
+}
+
+model BlogPost {
+  id              String         @id @default(uuid())
+  title           String
+  slug            String         @unique
+  excerpt         String?
+  content         Json
+  coverImage      String?
+  status          BlogPostStatus @default(DRAFT)
+  layout          BlogLayout     @default(STANDARD)
+  publishedAt     DateTime?
+  metaTitle       String?
+  metaDescription String?
+  readingMinutes  Int            @default(1)
+  authorId        String?
+  author          User?          @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  categoryId      String?
+  category        BlogCategory?  @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  tags            BlogTag[]
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@index([status, publishedAt])
 }

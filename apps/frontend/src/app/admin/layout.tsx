@@ -14,6 +14,7 @@ const NAV = [
   { href: '/admin/brands', label: 'Brands' },
   { href: '/admin/attributes', label: 'Attributes' },
   { href: '/admin/orders', label: 'Orders' },
+  { href: '/admin/blog', label: 'Blog' },
   { href: '/admin/coupons', label: 'Coupons' },
   { href: '/admin/shipping', label: 'Shipping' },
   { href: '/admin/payment', label: 'Payment' },
